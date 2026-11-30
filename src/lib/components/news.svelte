@@ -4,7 +4,8 @@
   const SHEET_ID = "1pYFPQVgCiLy6sNQAVaiHsIlsWDYfEMt__lb_nkblm_I";
   const TAB_NAME = "FF_Events";
   const AUTO_REFRESH_MS = 60000;
- 
+  const STORAGE_KEY_ALERT_MINS = "ff_alert_lead_minutes";
+  const STORAGE_KEY_SOUND_ON = "ff_alert_sound_enabled";
 
   function getTodayIstIso() {
     const parts = new Intl.DateTimeFormat("en-CA", {
@@ -15,6 +16,41 @@
     }).formatToParts(new Date());
     const get = (t) => parts.find((p) => p.type === t)?.value || "";
     return `${get("year")}-${get("month")}-${get("day")}`;
+  }
+
+  function addDaysToIso(isoDate, deltaDays) {
+    const dt = new Date(`${isoDate}T12:00:00+05:30`);
+    dt.setUTCDate(dt.getUTCDate() + deltaDays);
+    return dt.toISOString().slice(0, 10);
+  }
+
+  function getCurrentIstWeekBounds(todayIso) {
+    const dt = new Date(`${todayIso}T12:00:00+05:30`);
+    const dayOfWeek = dt.getUTCDay();
+    const diffFromMonday = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
+    const weekStartIso = addDaysToIso(todayIso, diffFromMonday);
+    const weekEndIso = addDaysToIso(weekStartIso, 6);
+    return { weekStartIso, weekEndIso };
+  }
+
+  function parseEventIstTimestamp(dateIso, timeIst) {
+    if (!dateIso || !timeIst || timeIst === "All Day") return null;
+    const match = String(timeIst)
+      .trim()
+      .match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
+    if (!match) return null;
+
+    let hours = Number(match[1]);
+    const minutes = Number(match[2]);
+    const meridiem = match[3].toUpperCase();
+
+    if (meridiem === "PM" && hours !== 12) hours += 12;
+    if (meridiem === "AM" && hours === 12) hours = 0;
+
+    const hh = String(hours).padStart(2, "0");
+    const mm = String(minutes).padStart(2, "0");
+    const dt = new Date(`${dateIso}T${hh}:${mm}:00+05:30`);
+    return isNaN(dt.getTime()) ? null : dt.getTime();
   }
 
   let events = [];
@@ -28,7 +64,108 @@
   let hasLoadedOnce = false;
   let errorMsg = "";
   let lastUpdated = "";
+  let nowMs = Date.now();
   let pollTimer = null;
+  let clockTimer = null;
+
+  // Configurable pre-news alert state (defaults to 15 minutes)
+  let alertLeadMinutes = 15;
+  let soundEnabled = true;
+  let audioCtx = null;
+  let alertedSlots = new Set();
+  let activeAlertEvents = [];
+
+  $: alertLeadMs = Math.max(1, Number(alertLeadMinutes) || 15) * 60 * 1000;
+
+  function playAlertChime() {
+    if (typeof window === "undefined") return;
+    try {
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContextClass) return;
+
+      if (!audioCtx) {
+        audioCtx = new AudioContextClass();
+      }
+      if (audioCtx.state === "suspended") {
+        audioCtx.resume();
+      }
+
+      const now = audioCtx.currentTime;
+      const notes = [880, 1174.66, 1318.51]; // A5 -> D6 -> E6 chime
+
+      notes.forEach((freq, idx) => {
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(freq, now + idx * 0.14);
+
+        gain.gain.setValueAtTime(0.0001, now + idx * 0.14);
+        gain.gain.exponentialRampToValueAtTime(0.22, now + idx * 0.14 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.14 + 0.45);
+
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start(now + idx * 0.14);
+        osc.stop(now + idx * 0.14 + 0.48);
+      });
+    } catch {
+      // Browser blocked audio until user interacts once
+    }
+  }
+
+  function handleSoundToggle() {
+    soundEnabled = !soundEnabled;
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(STORAGE_KEY_SOUND_ON, String(soundEnabled));
+    }
+    if (soundEnabled) {
+      playAlertChime();
+    }
+  }
+
+  function handleLeadMinutesChange(e) {
+    const val = Math.max(1, Math.min(180, Number(e.currentTarget.value) || 15));
+    alertLeadMinutes = val;
+    alertedSlots = new Set(); // Reset so newly configured window triggers cleanly
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(STORAGE_KEY_ALERT_MINS, String(val));
+    }
+    if (soundEnabled) {
+      playAlertChime();
+    }
+    checkUpcomingAlerts(Date.now());
+  }
+
+  function checkUpcomingAlerts(currentMs) {
+    if (!events.length) return;
+
+    const leadMs = Math.max(1, Number(alertLeadMinutes) || 15) * 60 * 1000;
+    const dueBySlot = new Map();
+
+    for (const row of events) {
+      if (row.timestampMs === null) continue;
+      const diff = row.timestampMs - currentMs;
+      if (diff > 0 && diff <= leadMs) {
+        const slotKey = `${row.date}|${row.timeIst}|${alertLeadMinutes}`;
+        if (!alertedSlots.has(slotKey)) {
+          if (!dueBySlot.has(slotKey)) dueBySlot.set(slotKey, []);
+          dueBySlot.get(slotKey).push(row);
+        }
+      }
+    }
+
+    if (dueBySlot.size > 0) {
+      const newlyTriggered = [];
+      for (const [slotKey, slotRows] of dueBySlot.entries()) {
+        alertedSlots.add(slotKey);
+        newlyTriggered.push(...slotRows);
+      }
+      activeAlertEvents = newlyTriggered;
+      if (soundEnabled) {
+        playAlertChime();
+      }
+    }
+  }
 
   function updateViewport() {
     if (typeof window !== "undefined") {
@@ -87,6 +224,14 @@
     return String(raw || "").trim();
   }
 
+  function normalizeTimeIst(rawTime) {
+    const val = String(rawTime || "").trim();
+    if (!val || /^all\s*day$/i.test(val) || val === "12:59 PM" || val === "12:59 AM") {
+      return "All Day";
+    }
+    return val;
+  }
+
   function handleDatePickerInput(e) {
     const val = e.currentTarget.value;
     selectedDate = val || "ALL";
@@ -117,26 +262,48 @@
         return;
       }
 
-      const parsed = [];
+      const dedupMap = new Map();
+
       for (let i = 1; i < lines.length; i++) {
         const cols = parseCsvRow(lines[i]);
         const impact = normalizeImpact(cols[3]);
         if (impact !== "High" && impact !== "Medium") continue;
 
-        parsed.push({
-          date: cols[0] || "",
-          timeIst: cols[1] || "",
+        const date = cols[0] || "";
+        const timeIst = normalizeTimeIst(cols[1]);
+
+        const row = {
+          date,
+          timeIst,
+          timestampMs: parseEventIstTimestamp(date, timeIst),
           currency: (cols[2] || "").toUpperCase(),
           impact,
           event: cols[4] || "",
           actual: cols[5] || "",
           forecast: cols[6] || "",
           previous: cols[7] || ""
-        });
+        };
+
+        const isAllDay = row.timeIst === "All Day";
+        const eventBase = `${row.date}|${row.currency}|${row.event.toLowerCase()}`;
+        const key = `${eventBase}|${isAllDay ? "ALL_DAY" : row.timeIst}`;
+
+        if (isAllDay) {
+          dedupMap.delete(`${eventBase}|6:35 AM`);
+        } else if (
+          row.timeIst === "6:35 AM" &&
+          dedupMap.has(`${eventBase}|ALL_DAY`)
+        ) {
+          continue;
+        }
+
+        dedupMap.set(key, row);
       }
 
-      events = parsed;
+      events = Array.from(dedupMap.values());
       hasLoadedOnce = true;
+      nowMs = Date.now();
+      checkUpcomingAlerts(nowMs);
       lastUpdated = new Date().toLocaleTimeString("en-IN", {
         timeZone: "Asia/Kolkata",
         hour: "2-digit",
@@ -154,7 +321,14 @@
   }
 
   $: todayIso = getTodayIstIso();
-  $: availableDates = [...new Set(events.map((e) => e.date).filter(Boolean))];
+  $: ({ weekStartIso, weekEndIso } = getCurrentIstWeekBounds(todayIso));
+  $: availableDates = [
+    ...new Set(
+      events
+        .map((e) => e.date)
+        .filter((d) => d && d >= weekStartIso && d <= weekEndIso)
+    )
+  ].sort();
   $: availableCurrencies = [...new Set(events.map((e) => e.currency).filter(Boolean))].sort();
 
   $: filteredEvents = events.filter((e) => {
@@ -169,7 +343,28 @@
     return true;
   });
 
+  $: nextUpcomingTimestampMs = (() => {
+    let earliest = Infinity;
+    for (const row of filteredEvents) {
+      if (row.timestampMs !== null && row.timestampMs >= nowMs && row.timestampMs < earliest) {
+        earliest = row.timestampMs;
+      }
+    }
+    return earliest === Infinity ? null : earliest;
+  })();
+
   onMount(() => {
+    if (typeof localStorage !== "undefined") {
+      const savedMins = Number(localStorage.getItem(STORAGE_KEY_ALERT_MINS));
+      if (savedMins >= 1 && savedMins <= 180) {
+        alertLeadMinutes = savedMins;
+      }
+      const savedSound = localStorage.getItem(STORAGE_KEY_SOUND_ON);
+      if (savedSound === "false") {
+        soundEnabled = false;
+      }
+    }
+
     updateViewport();
     window.addEventListener("resize", updateViewport);
     fetchForexEvents({ silent: false });
@@ -179,6 +374,11 @@
         fetchForexEvents({ silent: true });
       }, AUTO_REFRESH_MS);
     }
+
+    clockTimer = setInterval(() => {
+      nowMs = Date.now();
+      checkUpcomingAlerts(nowMs);
+    }, 5000);
   });
 
   onDestroy(() => {
@@ -187,6 +387,12 @@
     }
     if (pollTimer) {
       clearInterval(pollTimer);
+    }
+    if (clockTimer) {
+      clearInterval(clockTimer);
+    }
+    if (audioCtx) {
+      audioCtx.close().catch(() => {});
     }
   });
 </script>
@@ -216,47 +422,110 @@
           </p>
         </div>
 
-        <div class="mt-4 flex items-center gap-2 sm:mt-0 sm:ml-6 sm:flex-none">
-        
-          <!-- <button
+        <div class="mt-4 flex flex-wrap items-center gap-2 sm:mt-0 sm:ml-6 sm:flex-none">
+          <!-- Configurable Pre-News Sound Alert Control -->
+          <div class="inline-flex items-center rounded-md border border-zinc-700 bg-zinc-900 shadow-sm">
+            <button
+              type="button"
+              on:click={handleSoundToggle}
+              title={soundEnabled
+                ? `Alert sound ON (${alertLeadMinutes}m before event — click to mute)`
+                : "Alert sound MUTED (click to enable & test)"}
+              aria-label="Toggle pre-news alert sound"
+              class="inline-flex cursor-pointer items-center gap-1.5 rounded-l-md px-2.5 py-2 text-xs font-semibold transition {soundEnabled
+                ? 'bg-emerald-950/40 text-emerald-300 hover:bg-emerald-950/60'
+                : 'text-zinc-400 hover:text-zinc-200'}"
+            >
+              {#if soundEnabled}
+                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4 text-emerald-400" aria-hidden="true">
+                  <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" />
+                  <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
+                </svg>
+                <span>Alert</span>
+              {:else}
+                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true">
+                  <path d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5" />
+                  <path d="M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7" />
+                  <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
+                  <line x1="2" x2="22" y1="2" y2="22" />
+                </svg>
+                <span>Muted</span>
+              {/if}
+            </button>
+
+            <label class="inline-flex items-center border-l border-zinc-700 px-2 py-1.5 text-xs text-zinc-300">
+              <span class="sr-only">Alert lead time in minutes</span>
+              <select
+                value={alertLeadMinutes}
+                on:change={handleLeadMinutesChange}
+                aria-label="Alert minutes before news"
+                class="cursor-pointer bg-zinc-900 font-semibold text-white focus:outline-none"
+              >
+                <option value={5}>5 min</option>
+                <option value={10}>10 min</option>
+                <option value={15}>15 min</option>
+                <option value={20}>20 min</option>
+                <option value={30}>30 min</option>
+                <option value={60}>60 min</option>
+              </select>
+            </label>
+          </div>
+
+          <button
             type="button"
             on:click={() => fetchForexEvents({ silent: false })}
             disabled={isLoading}
-            class="block w-full cursor-pointer rounded-md bg-indigo-500 px-3.5 py-2 text-center text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-400 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400 disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto"
+            title="Refresh Now"
+            aria-label="Refresh Now"
+            class="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md border border-zinc-700 bg-zinc-900 p-2 text-zinc-200 shadow-sm transition hover:border-indigo-400 hover:bg-indigo-500/20 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400 disabled:cursor-not-allowed disabled:opacity-60"
           >
-          
-            {isLoading ? "Refreshing..." : "Refresh"}
-          </button> -->
-
-          <button
-          type="button"
-          on:click={() => fetchForexEvents({ silent: false })}
-          disabled={isLoading}
-          title="Refresh Now"
-          aria-label="Refresh Now"
-          class="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md border border-zinc-700 bg-zinc-900 p-2 text-zinc-200 shadow-sm transition hover:border-indigo-400 hover:bg-indigo-500/20 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400 disabled:cursor-not-allowed disabled:opacity-60"
-        >
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            class="h-5 w-5 {isLoading ? 'animate-spin text-indigo-300' : ''}"
-            aria-hidden="true"
-          >
-            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-            <path d="M3 3v5h5" />
-            <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
-            <path d="M16 16h5v5" />
-          </svg>
-        </button>
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              class="h-5 w-5 {isLoading ? 'animate-spin text-indigo-300' : ''}"
+              aria-hidden="true"
+            >
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+              <path d="M3 3v5h5" />
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+              <path d="M16 16h5v5" />
+            </svg>
+          </button>
         </div>
       </div>
 
-      <!-- Date Picker + Quick Date Pills -->
+      <!-- Upcoming News Alert Banner -->
+      {#if activeAlertEvents.length > 0}
+        <div class="mt-4 flex items-start justify-between gap-3 rounded-lg border border-emerald-500/45 bg-emerald-950/35 px-4 py-3 text-sm text-emerald-100">
+          <div class="space-y-1">
+            <p class="font-semibold text-emerald-300">
+              Upcoming News Within {alertLeadMinutes} Minutes
+            </p>
+            <ul class="space-y-0.5 text-xs text-emerald-100/90">
+              {#each activeAlertEvents as item}
+                <li>
+                  <span class="font-semibold">{item.timeIst}</span> •
+                  <span class="font-semibold">{item.currency}</span> ({item.impact}) — {item.event}
+                </li>
+              {/each}
+            </ul>
+          </div>
+          <button
+            type="button"
+            on:click={() => (activeAlertEvents = [])}
+            class="shrink-0 cursor-pointer rounded px-2 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-900/50"
+          >
+            Dismiss
+          </button>
+        </div>
+      {/if}
+
+      <!-- Date Picker + Current Week Date Pills -->
       <div class="mt-6 flex flex-col gap-3 border-t border-zinc-700 pt-4 sm:flex-row sm:items-center">
         <div class="flex items-center gap-2">
           <label class="inline-flex flex-1 items-center gap-2 rounded-md border border-zinc-600 bg-zinc-900/75 px-3 py-1.5 text-sm text-zinc-200 shadow-sm focus-within:border-indigo-400 focus-within:ring-1 focus-within:ring-indigo-400 sm:flex-initial">
@@ -269,16 +538,6 @@
               class="w-full cursor-pointer bg-transparent text-sm font-medium text-white focus:outline-none [color-scheme:dark] sm:w-auto"
             />
           </label>
-
-          <!-- {#if selectedDate !== "ALL"}
-            <button
-              type="button"
-              on:click={() => (selectedDate = "ALL")}
-              class="cursor-pointer rounded-md border border-zinc-600 bg-zinc-900/75 px-2.5 py-1.5 text-xs font-semibold text-zinc-200 shadow-sm transition hover:bg-zinc-900"
-            >
-              All Dates
-            </button>
-          {/if} -->
         </div>
 
         <div class="flex min-w-0 flex-1 gap-1.5 overflow-x-auto pb-1 sm:pb-0">
@@ -298,53 +557,6 @@
           {/each}
         </div>
       </div>
-
-      <!-- Filter Bar: Currency, Impact, Search -->
-      <!-- <div class="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
-        <div>
-          <label for="currency-filter" class="block text-xs font-medium text-zinc-300">
-            Currency
-          </label>
-          <select
-            id="currency-filter"
-            bind:value={selectedCurrency}
-            class="mt-1 block w-full rounded-md border border-zinc-600 bg-zinc-900/75 px-3 py-2 text-sm text-white shadow-sm focus:border-indigo-400 focus:ring-1 focus:ring-indigo-400 focus:outline-none"
-          >
-            <option value="ALL">All Currencies</option>
-            {#each availableCurrencies as c}
-              <option value={c}>{c}</option>
-            {/each}
-          </select>
-        </div>
-
-        <div>
-          <label for="impact-filter" class="block text-xs font-medium text-zinc-300">
-            Impact
-          </label>
-          <select
-            id="impact-filter"
-            bind:value={selectedImpact}
-            class="mt-1 block w-full rounded-md border border-zinc-600 bg-zinc-900/75 px-3 py-2 text-sm text-white shadow-sm focus:border-indigo-400 focus:ring-1 focus:ring-indigo-400 focus:outline-none"
-          >
-            <option value="ALL">All Impact</option>
-            <option value="High">High (Red)</option>
-            <option value="Medium">Medium (Orange)</option>
-          </select>
-        </div>
-
-        <div>
-          <label for="event-search" class="block text-xs font-medium text-zinc-300">
-            Search Event
-          </label>
-          <input
-            id="event-search"
-            type="search"
-            bind:value={searchQuery}
-            placeholder="CPI, PMI, GDP, Speeches..."
-            class="mt-1 block w-full rounded-md border border-zinc-600 bg-zinc-900/75 px-3 py-2 text-sm text-white placeholder-zinc-400 shadow-sm focus:border-indigo-400 focus:ring-1 focus:ring-indigo-400 focus:outline-none"
-          />
-        </div>
-      </div> -->
 
       <!-- Content Area -->
       {#if errorMsg}
@@ -366,13 +578,29 @@
         <!-- Mobile Stacked Cards (< sm) -->
         <div class="mt-6 space-y-3 sm:hidden">
           {#each filteredEvents as row}
-            <div class="rounded-lg border border-zinc-700 bg-zinc-900/65 p-4">
+            {@const isNextUp =
+              nextUpcomingTimestampMs !== null && row.timestampMs === nextUpcomingTimestampMs}
+            <div
+              class="rounded-lg border p-4 transition {isNextUp
+                ? 'border-emerald-400/60 bg-emerald-950/25 shadow-sm'
+                : 'border-zinc-700 bg-zinc-900/65'}"
+            >
               <div class="flex items-start justify-between gap-2">
                 <div>
                   <div class="flex flex-wrap items-center gap-2">
                     <span class="text-sm font-semibold text-white">{row.currency}</span>
-                    <span class="text-xs text-zinc-400">
+                    <span
+                      class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs font-semibold {isNextUp
+                        ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/40'
+                        : 'text-zinc-400'}"
+                    >
+                      {#if isNextUp}
+                        <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400"></span>
+                      {/if}
                       {formatDisplayDate(row.date, true)} • {row.timeIst}
+                      {#if isNextUp}
+                        <span class="ml-0.5 text-[10px] tracking-wide uppercase">Next</span>
+                      {/if}
                     </span>
                   </div>
                   <p class="mt-1 text-sm font-medium text-zinc-100">{row.event}</p>
@@ -419,7 +647,7 @@
                 <table class="min-w-full divide-y divide-zinc-700 bg-[#27272a]">
                   <thead>
                     <tr class="divide-x divide-zinc-700 bg-zinc-900/70">
-                      <th scope="col" class="py-3.5 pr-4 pl-4 text-left text-xs font-semibold tracking-wider text-zinc-200 uppercase sm:pl-4">
+                      <th scope="col" class="hidden py-3.5 pr-4 pl-4 text-left text-xs font-semibold tracking-wider text-zinc-200 uppercase sm:pl-4">
                         Date
                       </th>
                       <th scope="col" class="px-4 py-3.5 text-left text-xs font-semibold tracking-wider text-zinc-200 uppercase">
@@ -447,12 +675,26 @@
                   </thead>
                   <tbody class="divide-y divide-zinc-700 bg-[#27272a]">
                     {#each filteredEvents as row}
-                      <tr class="divide-x divide-zinc-700 transition hover:bg-zinc-900/45">
-                        <td class="py-3.5 pr-4 pl-4 text-sm font-medium whitespace-nowrap text-zinc-100 sm:pl-4">
+                      {@const isNextUp =
+                        nextUpcomingTimestampMs !== null && row.timestampMs === nextUpcomingTimestampMs}
+                      <tr
+                        class="divide-x divide-zinc-700 transition {isNextUp
+                          ? 'bg-emerald-950/30 hover:bg-emerald-950/45'
+                          : 'hover:bg-zinc-900/45'}"
+                      >
+                        <td class="hidden py-3.5 pr-4 pl-4 text-sm font-medium whitespace-nowrap text-zinc-100 sm:pl-4">
                           {formatDisplayDate(row.date, isMobile)}
                         </td>
-                        <td class="p-3.5 text-sm whitespace-nowrap text-zinc-300">
-                          {row.timeIst}
+                        <td class="p-3.5 text-sm whitespace-nowrap">
+                          {#if isNextUp}
+                            <span class="inline-flex items-center gap-1.5 rounded-md bg-emerald-500/20 px-2 py-0.5 font-semibold text-emerald-300 ring-1 ring-emerald-400/45">
+                              <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400"></span>
+                              {row.timeIst}
+                              <span class="text-[10px] tracking-wider text-emerald-200 uppercase">Next</span>
+                            </span>
+                          {:else}
+                            <span class="text-zinc-300">{row.timeIst}</span>
+                          {/if}
                         </td>
                         <td class="p-3.5 text-sm font-semibold whitespace-nowrap text-white">
                           {row.currency}
