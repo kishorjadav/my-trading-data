@@ -507,7 +507,7 @@
           type="button"
           on:click={() => switchCoin("BTC")}
           class="flex-1 cursor-pointer rounded-md border px-3 py-2 text-center text-sm font-semibold shadow-sm transition sm:flex-none {selectedCoin === 'BTC'
-            ? 'border-indigo-400 bg-indigo-500/20 text-indigo-200 hover:bg-indigo-500/30 hover:text-white'
+            ? 'border-emerald-300 bg-emerald-950/40 text-emerald-300 hover:bg-emerald-950/60 hover:text-zinc-300'
             : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600 hover:bg-[#2f2f34] hover:text-white'}"
         >
           BTC
@@ -517,7 +517,7 @@
           type="button"
           on:click={() => switchCoin("XAUT")}
           class="flex-1 cursor-pointer rounded-md border px-3 py-2 text-center text-sm font-semibold shadow-sm transition sm:flex-none {selectedCoin === 'XAUT'
-            ? 'border-indigo-400 bg-indigo-500/20 text-indigo-200 hover:bg-indigo-500/30 hover:text-white'
+            ? 'border-emerald-300 bg-emerald-950/40 text-emerald-300 hover:bg-emerald-950/60 hover:text-zinc-300'
             : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600 hover:bg-[#2f2f34] hover:text-white'}"
         >
           XAUT
@@ -531,7 +531,7 @@
           disabled={loading}
           title="Refresh Now"
           aria-label="Refresh Now"
-          class="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md border border-zinc-700 bg-zinc-900 p-2 text-zinc-200 shadow-sm transition hover:border-indigo-400 hover:bg-indigo-500/20 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400 disabled:cursor-not-allowed disabled:opacity-60"
+          class="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md border border-zinc-700 bg-zinc-900 p-2 text-zinc-200 shadow-sm transition hover:border-emerald-300 hover:bg-emerld-500/20 hover:text-emerald-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400 disabled:cursor-not-allowed disabled:opacity-60"
         >
           <svg
             xmlns="http://www.w3.org/2000/svg"
@@ -696,7 +696,7 @@
                 disabled={loading}
                 aria-current={num === currentPage ? "page" : undefined}
                 class="cursor-pointer rounded-md border px-2.5 py-1.5 text-xs font-semibold tabular-nums shadow-sm transition disabled:cursor-not-allowed disabled:opacity-60 sm:px-3 sm:text-sm {num === currentPage
-                  ? 'border-indigo-400 bg-indigo-500/20 text-indigo-200 hover:bg-indigo-500/30 hover:text-white'
+                  ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30 hover:text-white'
                   : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600 hover:bg-[#2f2f34] hover:text-white'}"
               >
                 {num}
