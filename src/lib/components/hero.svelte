@@ -660,7 +660,7 @@
                       {r.pcr}
                     </td>
                     <td class="px-2 py-3 text-center text-xs whitespace-nowrap sm:px-3 sm:py-4 sm:text-sm">
-                      <span class={r.trend.badgeClass}>{r.trend.label}</span>
+                      <span class={r.trend.badgeClass}>{r.trend.label} </span>
                     </td>
                     <td class="py-3 pr-3 pl-2 text-right text-xs font-semibold whitespace-nowrap text-white tabular-nums sm:py-4 sm:pr-6 sm:pl-3 sm:text-sm">
                       {r.maxPain}
