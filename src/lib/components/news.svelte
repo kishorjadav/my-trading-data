@@ -54,6 +54,39 @@
     return isNaN(dt.getTime()) ? null : dt.getTime();
   }
 
+  // Parses numeric values with optional K, M, B, T, or % suffixes (e.g. "7.44M", "-4.7K", "3.80%")
+  function parseMetricValue(raw) {
+    if (raw === null || raw === undefined) return null;
+    const cleaned = String(raw).trim().replace(/,/g, "");
+    if (!cleaned || cleaned === "—" || cleaned === "-") return null;
+
+    const match = cleaned.match(/^([+-]?\d+(?:\.\d+)?)\s*([KMBT%])?$/i);
+    if (!match) return null;
+
+    const num = Number(match[1]);
+    if (Number.isNaN(num)) return null;
+
+    const suffix = (match[2] || "").toUpperCase();
+    const multipliers = {
+      K: 1e3,
+      M: 1e6,
+      B: 1e9,
+      T: 1e12,
+      "%": 1
+    };
+
+    return num * (multipliers[suffix] || 1);
+  }
+
+  function compareForecastVsPrevious(forecastRaw, previousRaw) {
+    const fVal = parseMetricValue(forecastRaw);
+    const pVal = parseMetricValue(previousRaw);
+    if (fVal === null || pVal === null) return "none";
+    if (fVal > pVal) return "up";
+    if (fVal < pVal) return "down";
+    return "equal";
+  }
+
   let events = [];
   let selectedDate = getTodayIstIso();
   let selectedCurrency = "ALL";
@@ -127,7 +160,7 @@
   function handleLeadMinutesChange(e) {
     const val = Math.max(1, Math.min(180, Number(e.currentTarget.value) || 15));
     alertLeadMinutes = val;
-    alertedSlots = new Set(); // Reset so newly configured window triggers cleanly
+    alertedSlots = new Set();
     if (typeof localStorage !== "undefined") {
       localStorage.setItem(STORAGE_KEY_ALERT_MINS, String(val));
     }
@@ -600,6 +633,7 @@
           {#each filteredEvents as row}
             {@const isNextUp =
               nextUpcomingTimestampMs !== null && row.timestampMs === nextUpcomingTimestampMs}
+            {@const forecastTrend = compareForecastVsPrevious(row.forecast, row.previous)}
             <div
               class="rounded-lg border p-4 transition {isNextUp
                 ? 'border-emerald-400/60 bg-emerald-950/25 shadow-sm'
@@ -644,8 +678,27 @@
                 </div>
                 <div class="px-2 py-2">
                   <dt class="text-[11px] font-medium text-zinc-400">Forecast</dt>
-                  <dd class="mt-0.5 text-xs font-medium text-zinc-100">
-                    {row.forecast || "—"}
+                  <dd class="mt-0.5 inline-flex items-center justify-center gap-1 text-xs font-medium text-zinc-100">
+                    <span>{row.forecast || "—"}</span>
+                    {#if forecastTrend === "up"}
+                      <span
+                        title="Forecast higher than Previous ({row.previous})"
+                        class="inline-flex items-center text-emerald-400 animate-arrow-up"
+                      >
+                        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" class="h-3.5 w-3.5" aria-hidden="true">
+                          <path fill-rule="evenodd" d="M10 17a.75.75 0 0 1-.75-.75V5.612L5.29 9.77a.75.75 0 0 1-1.08-1.04l5.25-5.5a.75.75 0 0 1 1.08 0l5.25 5.5a.75.75 0 1 1-1.08 1.04l-3.96-4.158V16.25A.75.75 0 0 1 10 17Z" clip-rule="evenodd" />
+                        </svg>
+                      </span>
+                    {:else if forecastTrend === "down"}
+                      <span
+                        title="Forecast lower than Previous ({row.previous})"
+                        class="inline-flex items-center text-rose-400 animate-arrow-down"
+                      >
+                        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" class="h-3.5 w-3.5" aria-hidden="true">
+                          <path fill-rule="evenodd" d="M10 3a.75.75 0 0 1 .75.75v10.638l3.96-4.158a.75.75 0 1 1 1.08 1.04l-5.25 5.5a.75.75 0 0 1-1.08 0l-5.25-5.5a.75.75 0 1 1 1.08-1.04l3.96 4.158V3.75A.75.75 0 0 1 10 3Z" clip-rule="evenodd" />
+                        </svg>
+                      </span>
+                    {/if}
                   </dd>
                 </div>
                 <div class="px-2 py-2">
@@ -697,6 +750,7 @@
                     {#each filteredEvents as row}
                       {@const isNextUp =
                         nextUpcomingTimestampMs !== null && row.timestampMs === nextUpcomingTimestampMs}
+                      {@const forecastTrend = compareForecastVsPrevious(row.forecast, row.previous)}
                       <tr
                         class="divide-x divide-zinc-700 transition {isNextUp
                           ? 'bg-emerald-950/30 hover:bg-emerald-950/45'
@@ -735,7 +789,28 @@
                           {row.actual || "—"}
                         </td>
                         <td class="p-3.5 text-sm whitespace-nowrap text-zinc-200">
-                          {row.forecast || "—"}
+                          <span class="inline-flex items-center gap-1.5">
+                            <span>{row.forecast || "—"}</span>
+                            {#if forecastTrend === "up"}
+                              <span
+                                title="Forecast higher than Previous ({row.previous})"
+                                class="inline-flex items-center rounded bg-emerald-500/15 p-0.5 text-emerald-400 ring-1 ring-emerald-400/30 animate-arrow-up"
+                              >
+                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" class="h-3.5 w-3.5" aria-hidden="true">
+                                  <path fill-rule="evenodd" d="M10 17a.75.75 0 0 1-.75-.75V5.612L5.29 9.77a.75.75 0 0 1-1.08-1.04l5.25-5.5a.75.75 0 0 1 1.08 0l5.25 5.5a.75.75 0 1 1-1.08 1.04l-3.96-4.158V16.25A.75.75 0 0 1 10 17Z" clip-rule="evenodd" />
+                                </svg>
+                              </span>
+                            {:else if forecastTrend === "down"}
+                              <span
+                                title="Forecast lower than Previous ({row.previous})"
+                                class="inline-flex items-center rounded bg-rose-500/15 p-0.5 text-rose-400 ring-1 ring-rose-400/30 animate-arrow-down"
+                              >
+                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" class="h-3.5 w-3.5" aria-hidden="true">
+                                  <path fill-rule="evenodd" d="M10 3a.75.75 0 0 1 .75.75v10.638l3.96-4.158a.75.75 0 1 1 1.08 1.04l-5.25 5.5a.75.75 0 0 1-1.08 0l-5.25-5.5a.75.75 0 1 1 1.08-1.04l3.96 4.158V3.75A.75.75 0 0 1 10 3Z" clip-rule="evenodd" />
+                                </svg>
+                              </span>
+                            {/if}
+                          </span>
                         </td>
                         <td class="py-3.5 pr-4 pl-4 text-sm whitespace-nowrap text-zinc-300 sm:pr-4">
                           {row.previous || "—"}
@@ -752,3 +827,31 @@
     </div>
   </div>
 </div>
+
+<style>
+  @keyframes nudgeUp {
+    0%, 100% {
+      transform: translateY(0);
+    }
+    50% {
+      transform: translateY(-2.5px);
+    }
+  }
+
+  @keyframes nudgeDown {
+    0%, 100% {
+      transform: translateY(0);
+    }
+    50% {
+      transform: translateY(2.5px);
+    }
+  }
+
+  :global(.animate-arrow-up) {
+    animation: nudgeUp 1.6s ease-in-out infinite;
+  }
+
+  :global(.animate-arrow-down) {
+    animation: nudgeDown 1.6s ease-in-out infinite;
+  }
+</style>
