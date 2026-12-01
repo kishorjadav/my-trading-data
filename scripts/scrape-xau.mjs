@@ -9,24 +9,13 @@ async function scrapeLevels() {
   }
 
   const browser = await chromium.launch({
-    headless: true,
-    args: [
-      "--no-sandbox",
-      "--disable-setuid-sandbox",
-      "--disable-dev-shm-usage",
-      "--disable-blink-features=AutomationControlled"
-    ]
+    headless: false,
+    args: ["--disable-blink-features=AutomationControlled"]
   });
 
   const context = await browser.newContext({
     viewport: { width: 1440, height: 900 },
-    locale: "en-US",
-    userAgent:
-      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-  });
-
-  await context.addInitScript(() => {
-    Object.defineProperty(navigator, "webdriver", { get: () => undefined });
+    locale: "en-US"
   });
 
   const page = await context.newPage();
@@ -37,36 +26,11 @@ async function scrapeLevels() {
       timeout: 60000
     });
 
-    const heading = page.getByText("Key liquidation levels", { exact: false }).first();
-    await heading.waitFor({ timeout: 30000 });
-    await heading.scrollIntoViewIfNeeded();
+    await page.waitForSelector("text=Key liquidation levels", { timeout: 30000 });
+    await page.waitForTimeout(5000);
 
-    // Poll up to 20s for "From price" to populate instead of "—"
-    let populated = false;
-    for (let i = 0; i < 10; i++) {
-      await page.waitForTimeout(2000);
-      const hasData = await page.evaluate(() => {
-        const lines = (document.body?.innerText || "")
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .filter(Boolean);
-        const idx = lines.findIndex((l) => /^key liquidation levels$/i.test(l));
-        if (idx === -1) return false;
-        const slice = lines.slice(idx, idx + 35);
-        const fromIdx = slice.findIndex((l) => /^from price$/i.test(l));
-        const fromVal = fromIdx >= 0 ? slice[fromIdx + 1] : "—";
-        return fromVal && fromVal !== "—" && /\d/.test(fromVal);
-      });
-      if (hasData) {
-        populated = true;
-        break;
-      }
-    }
-
-    const result = await page.evaluate((didPopulate) => {
-      const title = document.title;
-      const bodyText = (document.body?.innerText || "").trim();
-      const lines = bodyText
+    const parsed = await page.evaluate(() => {
+      const lines = (document.body?.innerText || "")
         .split(/\r?\n/)
         .map((l) => l.trim())
         .filter(Boolean);
@@ -77,6 +41,7 @@ async function scrapeLevels() {
 
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
+
         if (/above.*short/i.test(line)) {
           side = "above";
           continue;
@@ -85,66 +50,57 @@ async function scrapeLevels() {
           side = "below";
           continue;
         }
-        if (/market overview|related tools|liquidation heatmaps of other coins/i.test(line)) {
+        if (/market overview/i.test(line)) {
           side = null;
           continue;
         }
         if (!side) continue;
 
-        // Match single-line format: "4,250.5 12.4M +1.2%"
-        const singleMatch = line.match(
-          /^([\d,]+(?:\.\d+)?)\s+([\d.]+[KMBT]?)\s+([+-]?\d+(?:\.\d+)?%)$/i
-        );
-        if (singleMatch) {
-          const row = {
-            price: Number(singleMatch[1].replace(/,/g, "")),
-            priceFormatted: singleMatch[1],
-            amount: singleMatch[2],
-            pctFromPrice: singleMatch[3]
-          };
-          if (side === "above") above.push(row);
-          if (side === "below") below.push(row);
-          continue;
-        }
+        // Pattern A: price on one line, then amount (e.g. 2.4M) and pct (e.g. +3.78% or -0.79%) nearby
+        const priceMatch = line.match(/^([\d,]+(?:\.\d+)?)$/);
+        if (priceMatch) {
+          const priceFormatted = priceMatch[1];
+          const price = Number(priceFormatted.replace(/,/g, ""));
+          const next1 = lines[i + 1] || "";
+          const next2 = lines[i + 2] || "";
 
-        // Match 3-line format: price, amount, pct on consecutive lines
-        const priceMatch = line.match(/^[\d,]+(?:\.\d+)?$/);
-        const amtMatch = (lines[i + 1] || "").match(/^[\d.]+[KMBT]?$/i);
-        const pctMatch = (lines[i + 2] || "").match(/^[+-]?\d+(?:\.\d+)?%$/);
-        if (priceMatch && amtMatch && pctMatch) {
-          const row = {
-            price: Number(priceMatch[0].replace(/,/g, "")),
-            priceFormatted: priceMatch[0],
-            amount: amtMatch[0],
-            pctFromPrice: pctMatch[0]
-          };
-          if (side === "above") above.push(row);
-          if (side === "below") below.push(row);
-          i += 2;
+          // Check if next1 is amount and next2 is pct
+          if (/^[\d.]+[KMBT]?$/i.test(next1) && /^[+-]?\d+(?:\.\d+)?%$/.test(next2)) {
+            const row = { price, priceFormatted, amount: next1, pctFromPrice: next2 };
+            if (side === "above") above.push(row);
+            if (side === "below") below.push(row);
+            i += 2;
+            continue;
+          }
+
+          // Check if next1 is "amount pct%" together
+          const combined = next1.match(/^([\d.]+[KMBT]?)\s+([+-]?\d+(?:\.\d+)?%)$/i);
+          if (combined) {
+            const row = {
+              price,
+              priceFormatted,
+              amount: combined[1],
+              pctFromPrice: combined[2]
+            };
+            if (side === "above") above.push(row);
+            if (side === "below") below.push(row);
+            i += 1;
+            continue;
+          }
         }
       }
 
-      const keyIdx = lines.findIndex((l) => /^key liquidation levels$/i.test(l));
-      const aroundKey = keyIdx >= 0 ? lines.slice(keyIdx, keyIdx + 45) : [];
+      return { above, below };
+    });
 
-      return {
-        title,
-        didPopulate,
-        aroundKey,
-        above,
-        below
-      };
-    }, populated);
-
-    if (!result.above.length && !result.below.length) {
-      console.error("Debug info:", JSON.stringify(result, null, 2));
-      throw new Error("Scraped empty levels from CoinGlass");
+    if (!parsed.above.length && !parsed.below.length) {
+      throw new Error("Could not parse any Above/Below liquidation rows on page");
     }
 
     const payload = {
       symbol: "XAU",
-      above: result.above,
-      below: result.below,
+      above: parsed.above,
+      below: parsed.below,
       updatedAt: new Date().toISOString()
     };
 
@@ -169,8 +125,7 @@ async function scrapeLevels() {
     }
 
     console.log(
-      `Live XAU liquidation levels saved (above: ${result.above.length}, below: ${result.below.length}):`,
-      payload.updatedAt
+      `Updated Gist! Above: ${parsed.above.length}, Below: ${parsed.below.length}, updatedAt: ${payload.updatedAt}`
     );
   } finally {
     await browser.close();
