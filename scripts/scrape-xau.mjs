@@ -47,6 +47,9 @@ async function scrapeLevels() {
         .map((l) => l.trim())
         .filter(Boolean);
 
+      const keyIdx = lines.findIndex((l) => /key liquidation levels/i.test(l));
+      const aroundKey = keyIdx >= 0 ? lines.slice(keyIdx, keyIdx + 50) : [];
+
       const above = [];
       const below = [];
       let side = null;
@@ -82,7 +85,7 @@ async function scrapeLevels() {
         hasKeyHeading: /key liquidation levels/i.test(bodyText),
         hasAbove: /above.*short/i.test(bodyText),
         hasBelow: /below.*long/i.test(bodyText),
-        sampleLines: lines.slice(0, 40),
+        aroundKey,
         above,
         below
       };
