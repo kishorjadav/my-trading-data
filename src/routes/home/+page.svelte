@@ -3,6 +3,7 @@
   import Hero from "$lib/components/hero.svelte";
   import News from "$lib/components/news.svelte";
  import KeyLiquidationLevels from "$lib/components/KeyLiquidationLevels.svelte";
+  
    import { onMount } from "svelte";
   $: path = $page.url.pathname;
   $: size = $page.url.pathname.split("/")[1];
@@ -51,11 +52,11 @@
   <Hero/>
  
 </section>
+
 <section>
-   <KeyLiquidationLevels sourceUrl="/api/xau-levels" symbol="XAU"/>
+  <KeyLiquidationLevels />
 </section>
 <section>
    <News/>
 </section>
-
 
