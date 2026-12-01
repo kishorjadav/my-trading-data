@@ -453,7 +453,7 @@
 
   function getRowHighlight(rowItem) {
     if (highlightedKeys.has(rowItem.rowKey)) {
-      return "bg-amber-500/15 hover:bg-amber-500/20";
+      return " bg-emerald-950/30 hover:bg-emerald-950/45 tracking-wider text-emerald-200";
     }
     return "";
   }
@@ -647,7 +647,7 @@
               <tbody class="divide-y divide-zinc-700/80 bg-[#27272a]">
                 {#each rows as r}
                   <tr class="divide-x divide-zinc-700/60 transition hover:bg-zinc-900/50 {getRowHighlight(r)}">
-                    <td class="py-3 pr-2 pl-3 text-xs font-medium whitespace-nowrap text-zinc-200 tabular-nums sm:py-4 sm:pr-3 sm:pl-6 sm:text-sm">
+                    <td class="py-3 pr-2 pl-3 text-xs font-medium whitespace-nowrap  tabular-nums sm:py-4 sm:pr-3 sm:pl-6 sm:text-sm {getRowHighlight(r)? getRowHighlight(r): "text-zinc-200"}">
                       {r.timeFormatted}
                     </td>
                     <td class="px-2 py-3 text-xs whitespace-nowrap text-zinc-100 tabular-nums sm:px-3 sm:py-4 sm:text-sm">
