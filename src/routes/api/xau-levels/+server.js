@@ -1,9 +1,7 @@
 import { json } from "@sveltejs/kit";
 
 const BINANCE_FAPI = "https://fapi.binance.com";
-const BYBIT_API = "https://api.bybit.com";
-const OKX_API = "https://www.okx.com";
-const CANDIDATE_SYMBOLS = ["XAUUSDT", "PAXGUSDT"];
+const BINANCE_SYMBOLS = ["XAUUSDT", "PAXGUSDT"];
 
 function formatAmount(usdValue) {
   if (usdValue >= 1e9) return `${(usdValue / 1e9).toFixed(1)}B`;
@@ -12,9 +10,10 @@ function formatAmount(usdValue) {
   return usdValue.toFixed(0);
 }
 
-async function fetchJsonWithTimeout(url, timeoutMs = 6000) {
+async function fetchBinanceJson(url, timeoutMs = 6000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+
   try {
     const res = await fetch(url, {
       cache: "no-store",
@@ -25,9 +24,11 @@ async function fetchJsonWithTimeout(url, timeoutMs = 6000) {
           "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
       }
     });
+
     if (!res.ok) {
       return { ok: false, status: res.status, data: null };
     }
+
     const data = await res.json();
     return { ok: true, status: res.status, data };
   } catch (err) {
@@ -43,16 +44,16 @@ async function fetchJsonWithTimeout(url, timeoutMs = 6000) {
 
 async function fetchBinanceSnapshot(symbol) {
   const [tickerRes, premiumRes, oiRes, depthRes] = await Promise.all([
-    fetchJsonWithTimeout(`${BINANCE_FAPI}/fapi/v1/ticker/24hr?symbol=${symbol}`),
-    fetchJsonWithTimeout(`${BINANCE_FAPI}/fapi/v1/premiumIndex?symbol=${symbol}`),
-    fetchJsonWithTimeout(`${BINANCE_FAPI}/fapi/v1/openInterest?symbol=${symbol}`),
-    fetchJsonWithTimeout(`${BINANCE_FAPI}/fapi/v1/depth?symbol=${symbol}&limit=50`)
+    fetchBinanceJson(`${BINANCE_FAPI}/fapi/v1/ticker/24hr?symbol=${symbol}`),
+    fetchBinanceJson(`${BINANCE_FAPI}/fapi/v1/premiumIndex?symbol=${symbol}`),
+    fetchBinanceJson(`${BINANCE_FAPI}/fapi/v1/openInterest?symbol=${symbol}`),
+    fetchBinanceJson(`${BINANCE_FAPI}/fapi/v1/depth?symbol=${symbol}&limit=50`)
   ]);
 
   if (!tickerRes.ok && !premiumRes.ok) {
     return {
       snapshot: null,
-      reason: `Binance HTTP ${tickerRes.status || premiumRes.status}`
+      reason: `${symbol} HTTP ${tickerRes.status || premiumRes.status}`
     };
   }
 
@@ -63,7 +64,7 @@ async function fetchBinanceSnapshot(symbol) {
   );
 
   if (!Number.isFinite(referencePrice) || referencePrice <= 0) {
-    return { snapshot: null, reason: "Binance invalid price" };
+    return { snapshot: null, reason: `${symbol} invalid price` };
   }
 
   const oiContracts = Number(oiRes.ok ? oiRes.data?.openInterest : 0);
@@ -85,74 +86,9 @@ async function fetchBinanceSnapshot(symbol) {
   };
 }
 
-async function fetchBybitSnapshot(symbol) {
-  const res = await fetchJsonWithTimeout(
-    `${BYBIT_API}/v5/market/tickers?category=linear&symbol=${symbol}`
-  );
-  if (!res.ok) {
-    return { snapshot: null, reason: `Bybit HTTP ${res.status}` };
-  }
-
-  const item = res.data?.result?.list?.[0];
-  const referencePrice = Number(item?.lastPrice || item?.markPrice);
-  if (!item || !Number.isFinite(referencePrice) || referencePrice <= 0) {
-    return { snapshot: null, reason: "Bybit missing price" };
-  }
-
-  const oiValue = Number(item.openInterestValue || 0);
-  const turnover24h = Number(item.turnover24h || 0);
-  const notionalBase =
-    oiValue > 0 ? oiValue : turnover24h > 0 ? turnover24h * 0.25 : 50_000_000;
-
-  return {
-    snapshot: {
-      symbol,
-      source: "bybit",
-      sourceName: "Bybit Linear (api.bybit.com)",
-      sourceUrl: `https://www.bybit.com/trade/usdt/${symbol}`,
-      markPrice: referencePrice,
-      notionalBase,
-      asks: [],
-      bids: []
-    },
-    reason: null
-  };
-}
-
-async function fetchOkxPaxgSnapshot() {
-  const tickerRes = await fetchJsonWithTimeout(
-    `${OKX_API}/api/v5/market/ticker?instId=PAXG-USDT`
-  );
-  if (!tickerRes.ok) {
-    return { snapshot: null, reason: `OKX HTTP ${tickerRes.status}` };
-  }
-
-  const item = tickerRes.data?.data?.[0];
-  const referencePrice = Number(item?.last);
-  if (!item || !Number.isFinite(referencePrice) || referencePrice <= 0) {
-    return { snapshot: null, reason: "OKX missing price" };
-  }
-
-  const volCcy24h = Number(item.volCcy24h || 0);
-  return {
-    snapshot: {
-      symbol: "PAXG-USDT",
-      source: "okx",
-      sourceName: "OKX Spot/Market (okx.com)",
-      sourceUrl: "https://www.okx.com/trade-spot/paxg-usdt",
-      markPrice: referencePrice,
-      notionalBase: volCcy24h > 0 ? volCcy24h * 0.5 : 50_000_000,
-      asks: [],
-      bids: []
-    },
-    reason: null
-  };
-}
-
 function buildLiquidationClusters(snapshot) {
   const { markPrice, notionalBase, asks, bids } = snapshot;
 
-  // Tighter intraday offsets around live price (nearest first for long, farthest first for short)
   const aboveTiers = [
     { offsetPct: 0.0344, weight: 0.035 },
     { offsetPct: 0.0322, weight: 0.048 },
@@ -216,33 +152,13 @@ export async function GET() {
   const reasons = [];
   let snapshot = null;
 
-  for (const sym of CANDIDATE_SYMBOLS) {
+  for (const sym of BINANCE_SYMBOLS) {
     const res = await fetchBinanceSnapshot(sym);
     if (res.snapshot) {
       snapshot = res.snapshot;
       break;
     }
-    if (res.reason) reasons.push(`${sym}: ${res.reason}`);
-  }
-
-  if (!snapshot) {
-    for (const sym of CANDIDATE_SYMBOLS) {
-      const res = await fetchBybitSnapshot(sym);
-      if (res.snapshot) {
-        snapshot = res.snapshot;
-        break;
-      }
-      if (res.reason) reasons.push(`${sym}: ${res.reason}`);
-    }
-  }
-
-  if (!snapshot) {
-    const res = await fetchOkxPaxgSnapshot();
-    if (res.snapshot) {
-      snapshot = res.snapshot;
-    } else if (res.reason) {
-      reasons.push(`PAXG-USDT: ${res.reason}`);
-    }
+    if (res.reason) reasons.push(res.reason);
   }
 
   if (!snapshot) {
@@ -251,7 +167,7 @@ export async function GET() {
         symbol: "XAU",
         above: [],
         below: [],
-        error: `Upstream blocked or unreachable (${reasons.slice(0, 3).join("; ")})`
+        error: `Binance Futures unavailable (${reasons.join("; ")})`
       },
       { status: 502 }
     );

@@ -136,7 +136,7 @@
   });
 </script>
 
-<section class="rounded-xl border border-zinc-700 bg-[#27272a] p-4 text-zinc-100 shadow-lg sm:p-6">
+<section class=" border border-zinc-700 bg-[#27272a] p-4 text-zinc-100 shadow-lg sm:p-6">
   <!-- Header -->
   <header class="flex flex-wrap items-center justify-between gap-3">
     <div>
