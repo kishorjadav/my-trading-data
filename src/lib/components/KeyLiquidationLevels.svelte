@@ -5,6 +5,8 @@
   export let title = "Key liquidation levels";
   export let symbol = "XAU";
 
+  let sourceSymbol = "";
+  let markPrice = null;
   let above = [];
   let below = [];
   let updatedAt = "";
@@ -44,7 +46,10 @@
     const priceFormatted =
       item?.priceFormatted ||
       (Number.isFinite(priceNum)
-        ? priceNum.toLocaleString("en-US", { maximumFractionDigits: 2 })
+        ? priceNum.toLocaleString("en-US", {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2
+          })
         : String(rawPrice));
 
     const amountText = item?.amount ?? "0";
@@ -91,9 +96,9 @@
         throw new Error(data?.error || `HTTP ${res.status}`);
       }
 
-      if (data?.symbol) {
-        symbol = data.symbol;
-      }
+      if (data?.symbol) symbol = data.symbol;
+      sourceSymbol = data?.sourceSymbol || "";
+      markPrice = Number.isFinite(Number(data?.markPrice)) ? Number(data.markPrice) : null;
 
       const rawAbove = Array.isArray(data?.above) ? data.above : [];
       const rawBelow = Array.isArray(data?.below) ? data.below : [];
@@ -126,7 +131,15 @@
     <div>
       <div class="liq-title-row">
         <h3>{title}</h3>
-        <span class="liq-symbol">{symbol}</span>
+        <span class="liq-symbol">{sourceSymbol || symbol}</span>
+        {#if markPrice !== null}
+          <span class="liq-mark">
+            Mark: ${markPrice.toLocaleString("en-US", {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2
+            })}
+          </span>
+        {/if}
       </div>
       <p class="liq-updated">Updated: {formatTimestamp(updatedAt)}</p>
     </div>
@@ -221,6 +234,7 @@
   .liq-title-row {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 8px;
   }
 
@@ -238,6 +252,16 @@
     background: rgba(250, 204, 21, 0.14);
     color: #facc15;
     border: 1px solid rgba(250, 204, 21, 0.3);
+  }
+
+  .liq-mark {
+    font-size: 0.78rem;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: #18202f;
+    color: #cbd5e1;
+    font-variant-numeric: tabular-nums;
   }
 
   .liq-updated {
