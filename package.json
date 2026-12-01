@@ -46,8 +46,10 @@
 		"svelte"
 	],
 	"dependencies": {
+		"@sparticuz/chromium": "^158.0.0",
 		"@tailwindcss/vite": "^4.1.13",
 		"papaparse": "^5.5.3",
+		"playwright-core": "^1.65.1",
 		"tailwindcss": "^4.1.13"
 	}
 }

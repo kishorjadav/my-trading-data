@@ -1,5 +1,6 @@
 import { json } from "@sveltejs/kit";
-import { chromium } from "playwright";
+import { chromium as playwrightCore } from "playwright-core";
+import chromiumPkg from "@sparticuz/chromium";
 
 const COINPERPS_URL = "https://www.coinperps.com/gold-liquidation-heatmap";
 
@@ -15,10 +16,20 @@ export async function GET() {
   let browser;
 
   try {
-    browser = await chromium.launch({
-      headless: true,
-      args: ["--no-sandbox", "--disable-setuid-sandbox"]
-    });
+    if (process.platform === "linux") {
+      browser = await playwrightCore.launch({
+        args: chromiumPkg.args,
+        defaultViewport: chromiumPkg.defaultViewport,
+        executablePath: await chromiumPkg.executablePath(),
+        headless: true
+      });
+    } else {
+      const { chromium } = await import("playwright");
+      browser = await chromium.launch({
+        headless: true,
+        args: ["--no-sandbox", "--disable-setuid-sandbox"]
+      });
+    }
 
     const context = await browser.newContext({
       viewport: { width: 1440, height: 900 },
