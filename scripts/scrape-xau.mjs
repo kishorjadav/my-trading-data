@@ -8,40 +8,41 @@ async function scrapeLevels() {
     throw new Error("Missing GIST_ID or GH_TOKEN environment variables");
   }
 
-  const browser = await chromium.launch({ headless: true });
-  const page = await browser.newPage({
+  const browser = await chromium.launch({
+    headless: true,
+    args: [
+      "--no-sandbox",
+      "--disable-setuid-sandbox",
+      "--disable-dev-shm-usage",
+      "--disable-blink-features=AutomationControlled"
+    ]
+  });
+
+  const context = await browser.newContext({
     viewport: { width: 1440, height: 900 },
+    locale: "en-US",
     userAgent:
       "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
   });
 
+  await context.addInitScript(() => {
+    Object.defineProperty(navigator, "webdriver", { get: () => undefined });
+  });
+
+  const page = await context.newPage();
+
   try {
     await page.goto("https://www.coinglass.com/LiquidationHeatMap/XAU", {
-      waitUntil: "domcontentloaded",
-      timeout: 45000
+      waitUntil: "networkidle",
+      timeout: 60000
     });
 
-    await page
-      .getByText("Key liquidation levels", { exact: false })
-      .first()
-      .waitFor({ timeout: 30000 });
-    await page.waitForTimeout(2500);
+    await page.waitForTimeout(5000);
 
-    const extracted = await page.evaluate(() => {
-      const heading = Array.from(
-        document.querySelectorAll("div, span, h1, h2, h3, h4")
-      ).find((el) => el.textContent?.trim() === "Key liquidation levels");
-
-      let card = heading?.parentElement;
-      for (let i = 0; i < 6 && card; i++) {
-        const txt = card.innerText || "";
-        if (txt.includes("Above") && txt.includes("Below")) break;
-        card = card.parentElement;
-      }
-
-      if (!card) return { above: [], below: [] };
-
-      const lines = (card.innerText || "")
+    const debugInfo = await page.evaluate(() => {
+      const title = document.title;
+      const bodyText = (document.body?.innerText || "").trim();
+      const lines = bodyText
         .split(/\r?\n/)
         .map((l) => l.trim())
         .filter(Boolean);
@@ -76,17 +77,26 @@ async function scrapeLevels() {
         }
       }
 
-      return { above, below };
+      return {
+        title,
+        hasKeyHeading: /key liquidation levels/i.test(bodyText),
+        hasAbove: /above.*short/i.test(bodyText),
+        hasBelow: /below.*long/i.test(bodyText),
+        sampleLines: lines.slice(0, 40),
+        above,
+        below
+      };
     });
 
-    if (!extracted.above.length && !extracted.below.length) {
+    if (!debugInfo.above.length && !debugInfo.below.length) {
+      console.error("Debug info:", JSON.stringify(debugInfo, null, 2));
       throw new Error("Scraped empty levels from CoinGlass");
     }
 
     const payload = {
       symbol: "XAU",
-      above: extracted.above,
-      below: extracted.below,
+      above: debugInfo.above,
+      below: debugInfo.below,
       updatedAt: new Date().toISOString()
     };
 
