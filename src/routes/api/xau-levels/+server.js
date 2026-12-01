@@ -2,6 +2,7 @@ import { json } from "@sveltejs/kit";
 
 const BINANCE_FAPI = "https://fapi.binance.com";
 const BYBIT_API = "https://api.bybit.com";
+const OKX_API = "https://www.okx.com";
 const CANDIDATE_SYMBOLS = ["XAUUSDT", "PAXGUSDT"];
 
 function formatAmount(usdValue) {
@@ -11,75 +12,130 @@ function formatAmount(usdValue) {
   return usdValue.toFixed(0);
 }
 
-async function fetchBinanceSnapshot(symbol) {
-  const headers = {
-    Accept: "application/json",
-    "User-Agent": "Mozilla/5.0"
-  };
+async function fetchJsonWithTimeout(url, timeoutMs = 6000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      cache: "no-store",
+      signal: controller.signal,
+      headers: {
+        Accept: "application/json, text/plain, */*",
+        "User-Agent":
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+      }
+    });
+    if (!res.ok) {
+      return { ok: false, status: res.status, data: null };
+    }
+    const data = await res.json();
+    return { ok: true, status: res.status, data };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      error: err instanceof Error ? err.message : "Network error"
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
+async function fetchBinanceSnapshot(symbol) {
   const [tickerRes, premiumRes, oiRes, depthRes] = await Promise.all([
-    fetch(`${BINANCE_FAPI}/fapi/v1/ticker/24hr?symbol=${symbol}`, { cache: "no-store", headers }),
-    fetch(`${BINANCE_FAPI}/fapi/v1/premiumIndex?symbol=${symbol}`, { cache: "no-store", headers }),
-    fetch(`${BINANCE_FAPI}/fapi/v1/openInterest?symbol=${symbol}`, { cache: "no-store", headers }),
-    fetch(`${BINANCE_FAPI}/fapi/v1/depth?symbol=${symbol}&limit=50`, { cache: "no-store", headers })
+    fetchJsonWithTimeout(`${BINANCE_FAPI}/fapi/v1/ticker/24hr?symbol=${symbol}`),
+    fetchJsonWithTimeout(`${BINANCE_FAPI}/fapi/v1/premiumIndex?symbol=${symbol}`),
+    fetchJsonWithTimeout(`${BINANCE_FAPI}/fapi/v1/openInterest?symbol=${symbol}`),
+    fetchJsonWithTimeout(`${BINANCE_FAPI}/fapi/v1/depth?symbol=${symbol}&limit=50`)
   ]);
 
   if (!tickerRes.ok || !premiumRes.ok) {
-    return null;
+    return {
+      snapshot: null,
+      reason: `Binance HTTP ${tickerRes.status || premiumRes.status}`
+    };
   }
 
-  const ticker = await tickerRes.json();
-  const premium = await premiumRes.json();
-  const oiData = oiRes.ok ? await oiRes.json() : null;
-  const depth = depthRes.ok ? await depthRes.json() : { asks: [], bids: [] };
-
-  const markPrice = Number(premium.markPrice || ticker.lastPrice);
+  const ticker = tickerRes.data;
+  const premium = premiumRes.data;
+  const markPrice = Number(premium?.markPrice || ticker?.lastPrice);
   if (!Number.isFinite(markPrice) || markPrice <= 0) {
-    return null;
+    return { snapshot: null, reason: "Binance invalid markPrice" };
   }
 
-  const oiContracts = Number(oiData?.openInterest || 0);
-  const quoteVol = Number(ticker.quoteVolume || 0);
+  const oiContracts = Number(oiRes.ok ? oiRes.data?.openInterest : 0);
+  const quoteVol = Number(ticker?.quoteVolume || 0);
   const notionalBase = oiContracts > 0 ? oiContracts * markPrice : quoteVol * 0.25;
 
   return {
-    symbol,
-    source: "binance",
-    markPrice,
-    notionalBase: notionalBase > 0 ? notionalBase : 50_000_000,
-    asks: Array.isArray(depth.asks) ? depth.asks : [],
-    bids: Array.isArray(depth.bids) ? depth.bids : []
+    snapshot: {
+      symbol,
+      source: "binance",
+      markPrice,
+      notionalBase: notionalBase > 0 ? notionalBase : 50_000_000,
+      asks: Array.isArray(depthRes.data?.asks) ? depthRes.data.asks : [],
+      bids: Array.isArray(depthRes.data?.bids) ? depthRes.data.bids : []
+    },
+    reason: null
   };
 }
 
 async function fetchBybitSnapshot(symbol) {
-  const res = await fetch(
-    `${BYBIT_API}/v5/market/tickers?category=linear&symbol=${symbol}`,
-    {
-      cache: "no-store",
-      headers: { Accept: "application/json", "User-Agent": "Mozilla/5.0" }
-    }
+  const res = await fetchJsonWithTimeout(
+    `${BYBIT_API}/v5/market/tickers?category=linear&symbol=${symbol}`
   );
+  if (!res.ok) {
+    return { snapshot: null, reason: `Bybit HTTP ${res.status}` };
+  }
 
-  if (!res.ok) return null;
-  const data = await res.json();
-  const item = data?.result?.list?.[0];
-  if (!item) return null;
-
-  const markPrice = Number(item.markPrice || item.lastPrice);
-  if (!Number.isFinite(markPrice) || markPrice <= 0) return null;
+  const item = res.data?.result?.list?.[0];
+  const markPrice = Number(item?.markPrice || item?.lastPrice);
+  if (!item || !Number.isFinite(markPrice) || markPrice <= 0) {
+    return { snapshot: null, reason: "Bybit missing markPrice" };
+  }
 
   const oiValue = Number(item.openInterestValue || 0);
   const turnover24h = Number(item.turnover24h || 0);
   const notionalBase = oiValue > 0 ? oiValue : turnover24h > 0 ? turnover24h * 0.25 : 50_000_000;
 
   return {
-    symbol,
-    source: "bybit",
-    markPrice,
-    notionalBase,
-    asks: [],
-    bids: []
+    snapshot: {
+      symbol,
+      source: "bybit",
+      markPrice,
+      notionalBase,
+      asks: [],
+      bids: []
+    },
+    reason: null
+  };
+}
+
+async function fetchOkxPaxgSnapshot() {
+  const tickerRes = await fetchJsonWithTimeout(
+    `${OKX_API}/api/v5/market/ticker?instId=PAXG-USDT`
+  );
+  if (!tickerRes.ok) {
+    return { snapshot: null, reason: `OKX HTTP ${tickerRes.status}` };
+  }
+
+  const item = tickerRes.data?.data?.[0];
+  const markPrice = Number(item?.last);
+  if (!item || !Number.isFinite(markPrice) || markPrice <= 0) {
+    return { snapshot: null, reason: "OKX missing price" };
+  }
+
+  const volCcy24h = Number(item.volCcy24h || 0);
+  return {
+    snapshot: {
+      symbol: "PAXG-USDT",
+      source: "okx",
+      markPrice,
+      notionalBase: volCcy24h > 0 ? volCcy24h * 0.5 : 50_000_000,
+      asks: [],
+      bids: []
+    },
+    reason: null
   };
 }
 
@@ -134,53 +190,59 @@ function buildLiquidationClusters(snapshot) {
 }
 
 export async function GET() {
-  try {
-    let snapshot = null;
+  const reasons = [];
+  let snapshot = null;
 
+  for (const sym of CANDIDATE_SYMBOLS) {
+    const res = await fetchBinanceSnapshot(sym);
+    if (res.snapshot) {
+      snapshot = res.snapshot;
+      break;
+    }
+    if (res.reason) reasons.push(`${sym}: ${res.reason}`);
+  }
+
+  if (!snapshot) {
     for (const sym of CANDIDATE_SYMBOLS) {
-      snapshot = await fetchBinanceSnapshot(sym);
-      if (snapshot) break;
-    }
-
-    if (!snapshot) {
-      for (const sym of CANDIDATE_SYMBOLS) {
-        snapshot = await fetchBybitSnapshot(sym);
-        if (snapshot) break;
+      const res = await fetchBybitSnapshot(sym);
+      if (res.snapshot) {
+        snapshot = res.snapshot;
+        break;
       }
+      if (res.reason) reasons.push(`${sym}: ${res.reason}`);
     }
+  }
 
-    if (!snapshot) {
-      return json(
-        {
-          symbol: "XAU",
-          above: [],
-          below: [],
-          error: "Unable to fetch live XAUUSDT / PAXGUSDT data from Binance or Bybit"
-        },
-        { status: 502 }
-      );
+  if (!snapshot) {
+    const res = await fetchOkxPaxgSnapshot();
+    if (res.snapshot) {
+      snapshot = res.snapshot;
+    } else if (res.reason) {
+      reasons.push(`PAXG-USDT: ${res.reason}`);
     }
+  }
 
-    const { above, below } = buildLiquidationClusters(snapshot);
-
-    return json({
-      symbol: "XAU",
-      sourceSymbol: snapshot.symbol,
-      sourceExchange: snapshot.source,
-      markPrice: snapshot.markPrice,
-      above,
-      below,
-      updatedAt: new Date().toISOString()
-    });
-  } catch (err) {
+  if (!snapshot) {
     return json(
       {
         symbol: "XAU",
         above: [],
         below: [],
-        error: err instanceof Error ? err.message : "Failed to compute live XAU levels"
+        error: `Upstream blocked or unreachable from Vercel (${reasons.slice(0, 3).join("; ")})`
       },
-      { status: 500 }
+      { status: 502 }
     );
   }
+
+  const { above, below } = buildLiquidationClusters(snapshot);
+
+  return json({
+    symbol: "XAU",
+    sourceSymbol: snapshot.symbol,
+    sourceExchange: snapshot.source,
+    markPrice: snapshot.markPrice,
+    above,
+    below,
+    updatedAt: new Date().toISOString()
+  });
 }
