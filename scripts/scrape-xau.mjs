@@ -2,6 +2,7 @@ import { chromium } from "playwright";
 
 const GIST_ID = process.env.GIST_ID;
 const GH_TOKEN = process.env.GH_TOKEN;
+const IS_HEADLESS = process.env.CI === "true" || process.env.HEADLESS === "true";
 
 async function scrapeLevels() {
   if (!GIST_ID || !GH_TOKEN) {
@@ -9,13 +10,22 @@ async function scrapeLevels() {
   }
 
   const browser = await chromium.launch({
-    headless: false,
-    args: ["--disable-blink-features=AutomationControlled"]
+    headless: IS_HEADLESS,
+    args: [
+      ...(IS_HEADLESS ? ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"] : []),
+      "--disable-blink-features=AutomationControlled"
+    ]
   });
 
   const context = await browser.newContext({
     viewport: { width: 1440, height: 900 },
-    locale: "en-US"
+    locale: "en-US",
+    userAgent:
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+  });
+
+  await context.addInitScript(() => {
+    Object.defineProperty(navigator, "webdriver", { get: () => undefined });
   });
 
   const page = await context.newPage();
@@ -26,7 +36,9 @@ async function scrapeLevels() {
       timeout: 60000
     });
 
-    await page.waitForSelector("text=Key liquidation levels", { timeout: 30000 });
+    const heading = page.getByText("Key liquidation levels", { exact: false }).first();
+    await heading.waitFor({ timeout: 30000 });
+    await heading.scrollIntoViewIfNeeded();
     await page.waitForTimeout(5000);
 
     const parsed = await page.evaluate(() => {
@@ -56,7 +68,23 @@ async function scrapeLevels() {
         }
         if (!side) continue;
 
-        // Pattern A: price on one line, then amount (e.g. 2.4M) and pct (e.g. +3.78% or -0.79%) nearby
+        // Single-line row: "3,793 2.4M +3.78%"
+        const singleMatch = line.match(
+          /^([\d,]+(?:\.\d+)?)\s+([\d.]+[KMBT]?)\s+([+-]?\d+(?:\.\d+)?%)$/i
+        );
+        if (singleMatch) {
+          const row = {
+            price: Number(singleMatch[1].replace(/,/g, "")),
+            priceFormatted: singleMatch[1],
+            amount: singleMatch[2],
+            pctFromPrice: singleMatch[3]
+          };
+          if (side === "above") above.push(row);
+          if (side === "below") below.push(row);
+          continue;
+        }
+
+        // Multi-line row: price on one line, followed by amount and percentage
         const priceMatch = line.match(/^([\d,]+(?:\.\d+)?)$/);
         if (priceMatch) {
           const priceFormatted = priceMatch[1];
@@ -64,7 +92,6 @@ async function scrapeLevels() {
           const next1 = lines[i + 1] || "";
           const next2 = lines[i + 2] || "";
 
-          // Check if next1 is amount and next2 is pct
           if (/^[\d.]+[KMBT]?$/i.test(next1) && /^[+-]?\d+(?:\.\d+)?%$/.test(next2)) {
             const row = { price, priceFormatted, amount: next1, pctFromPrice: next2 };
             if (side === "above") above.push(row);
@@ -73,7 +100,6 @@ async function scrapeLevels() {
             continue;
           }
 
-          // Check if next1 is "amount pct%" together
           const combined = next1.match(/^([\d.]+[KMBT]?)\s+([+-]?\d+(?:\.\d+)?%)$/i);
           if (combined) {
             const row = {
@@ -85,7 +111,6 @@ async function scrapeLevels() {
             if (side === "above") above.push(row);
             if (side === "below") below.push(row);
             i += 1;
-            continue;
           }
         }
       }
