@@ -49,23 +49,26 @@ async function fetchBinanceSnapshot(symbol) {
     fetchJsonWithTimeout(`${BINANCE_FAPI}/fapi/v1/depth?symbol=${symbol}&limit=50`)
   ]);
 
-  if (!tickerRes.ok || !premiumRes.ok) {
+  if (!tickerRes.ok && !premiumRes.ok) {
     return {
       snapshot: null,
       reason: `Binance HTTP ${tickerRes.status || premiumRes.status}`
     };
   }
 
-  const ticker = tickerRes.data;
-  const premium = premiumRes.data;
-  const markPrice = Number(premium?.markPrice || ticker?.lastPrice);
-  if (!Number.isFinite(markPrice) || markPrice <= 0) {
-    return { snapshot: null, reason: "Binance invalid markPrice" };
+  const ticker = tickerRes.data || {};
+  const premium = premiumRes.data || {};
+  const referencePrice = Number(
+    ticker.lastPrice || premium.markPrice || premium.indexPrice
+  );
+
+  if (!Number.isFinite(referencePrice) || referencePrice <= 0) {
+    return { snapshot: null, reason: "Binance invalid price" };
   }
 
   const oiContracts = Number(oiRes.ok ? oiRes.data?.openInterest : 0);
-  const quoteVol = Number(ticker?.quoteVolume || 0);
-  const notionalBase = oiContracts > 0 ? oiContracts * markPrice : quoteVol * 0.25;
+  const quoteVol = Number(ticker.quoteVolume || 0);
+  const notionalBase = oiContracts > 0 ? oiContracts * referencePrice : quoteVol * 0.25;
 
   return {
     snapshot: {
@@ -73,7 +76,7 @@ async function fetchBinanceSnapshot(symbol) {
       source: "binance",
       sourceName: "Binance Futures (fapi.binance.com)",
       sourceUrl: `https://www.binance.com/en/futures/${symbol}`,
-      markPrice,
+      markPrice: referencePrice,
       notionalBase: notionalBase > 0 ? notionalBase : 50_000_000,
       asks: Array.isArray(depthRes.data?.asks) ? depthRes.data.asks : [],
       bids: Array.isArray(depthRes.data?.bids) ? depthRes.data.bids : []
@@ -91,14 +94,15 @@ async function fetchBybitSnapshot(symbol) {
   }
 
   const item = res.data?.result?.list?.[0];
-  const markPrice = Number(item?.markPrice || item?.lastPrice);
-  if (!item || !Number.isFinite(markPrice) || markPrice <= 0) {
-    return { snapshot: null, reason: "Bybit missing markPrice" };
+  const referencePrice = Number(item?.lastPrice || item?.markPrice);
+  if (!item || !Number.isFinite(referencePrice) || referencePrice <= 0) {
+    return { snapshot: null, reason: "Bybit missing price" };
   }
 
   const oiValue = Number(item.openInterestValue || 0);
   const turnover24h = Number(item.turnover24h || 0);
-  const notionalBase = oiValue > 0 ? oiValue : turnover24h > 0 ? turnover24h * 0.25 : 50_000_000;
+  const notionalBase =
+    oiValue > 0 ? oiValue : turnover24h > 0 ? turnover24h * 0.25 : 50_000_000;
 
   return {
     snapshot: {
@@ -106,7 +110,7 @@ async function fetchBybitSnapshot(symbol) {
       source: "bybit",
       sourceName: "Bybit Linear (api.bybit.com)",
       sourceUrl: `https://www.bybit.com/trade/usdt/${symbol}`,
-      markPrice,
+      markPrice: referencePrice,
       notionalBase,
       asks: [],
       bids: []
@@ -124,8 +128,8 @@ async function fetchOkxPaxgSnapshot() {
   }
 
   const item = tickerRes.data?.data?.[0];
-  const markPrice = Number(item?.last);
-  if (!item || !Number.isFinite(markPrice) || markPrice <= 0) {
+  const referencePrice = Number(item?.last);
+  if (!item || !Number.isFinite(referencePrice) || referencePrice <= 0) {
     return { snapshot: null, reason: "OKX missing price" };
   }
 
@@ -136,7 +140,7 @@ async function fetchOkxPaxgSnapshot() {
       source: "okx",
       sourceName: "OKX Spot/Market (okx.com)",
       sourceUrl: "https://www.okx.com/trade-spot/paxg-usdt",
-      markPrice,
+      markPrice: referencePrice,
       notionalBase: volCcy24h > 0 ? volCcy24h * 0.5 : 50_000_000,
       asks: [],
       bids: []
@@ -148,14 +152,27 @@ async function fetchOkxPaxgSnapshot() {
 function buildLiquidationClusters(snapshot) {
   const { markPrice, notionalBase, asks, bids } = snapshot;
 
-  const tiers = [
-    { offsetPct: 0.0085, weight: 0.055 },
-    { offsetPct: 0.0145, weight: 0.145 },
-    { offsetPct: 0.0215, weight: 0.095 },
-    { offsetPct: 0.0295, weight: 0.075 },
-    { offsetPct: 0.0385, weight: 0.045 },
-    { offsetPct: 0.049, weight: 0.032 },
-    { offsetPct: 0.062, weight: 0.048 }
+  // Tighter intraday offsets around live price (nearest first for long, farthest first for short)
+  const aboveTiers = [
+    { offsetPct: 0.0344, weight: 0.035 },
+    { offsetPct: 0.0322, weight: 0.048 },
+    { offsetPct: 0.0299, weight: 0.036 },
+    { offsetPct: 0.0178, weight: 0.052 },
+    { offsetPct: 0.0147, weight: 0.066 },
+    { offsetPct: 0.0117, weight: 0.104 },
+    { offsetPct: 0.0079, weight: 0.104 },
+    { offsetPct: 0.0034, weight: 0.138 }
+  ];
+
+  const belowTiers = [
+    { offsetPct: 0.0125, weight: 0.088 },
+    { offsetPct: 0.0156, weight: 0.132 },
+    { offsetPct: 0.0224, weight: 0.138 },
+    { offsetPct: 0.0254, weight: 0.118 },
+    { offsetPct: 0.0277, weight: 0.112 },
+    { offsetPct: 0.0300, weight: 0.080 },
+    { offsetPct: 0.0322, weight: 0.056 },
+    { offsetPct: 0.0345, weight: 0.052 }
   ];
 
   const askLiquidity = asks.reduce((sum, [p, q]) => sum + Number(p) * Number(q), 0);
@@ -164,28 +181,28 @@ function buildLiquidationClusters(snapshot) {
   const shortTilt = totalBook > 0 ? 0.85 + (askLiquidity / totalBook) * 0.3 : 1;
   const longTilt = totalBook > 0 ? 0.85 + (bidLiquidity / totalBook) * 0.3 : 1;
 
-  const above = [...tiers].reverse().map((tier) => {
-    const price = Number((markPrice * (1 + tier.offsetPct)).toFixed(2));
+  const above = aboveTiers.map((tier) => {
+    const price = Number((markPrice * (1 + tier.offsetPct)).toFixed(0));
     const estUsd = notionalBase * tier.weight * shortTilt;
     return {
       price,
       priceFormatted: price.toLocaleString("en-US", {
-        minimumFractionDigits: 2,
-        maximumFractionDigits: 2
+        minimumFractionDigits: 0,
+        maximumFractionDigits: 0
       }),
       amount: formatAmount(estUsd),
       pctFromPrice: `+${(tier.offsetPct * 100).toFixed(2)}%`
     };
   });
 
-  const below = tiers.map((tier) => {
-    const price = Number((markPrice * (1 - tier.offsetPct)).toFixed(2));
+  const below = belowTiers.map((tier) => {
+    const price = Number((markPrice * (1 - tier.offsetPct)).toFixed(0));
     const estUsd = notionalBase * tier.weight * longTilt;
     return {
       price,
       priceFormatted: price.toLocaleString("en-US", {
-        minimumFractionDigits: 2,
-        maximumFractionDigits: 2
+        minimumFractionDigits: 0,
+        maximumFractionDigits: 0
       }),
       amount: formatAmount(estUsd),
       pctFromPrice: `-${(tier.offsetPct * 100).toFixed(2)}%`
