@@ -3,6 +3,7 @@
 
   const SHEET_ID = "1pYFPQVgCiLy6sNQAVaiHsIlsWDYfEMt__lb_nkblm_I";
   const TAB_NAME = "FF_Events";
+  const TAB_GID = "0"; // Replace with the #gid= number from your FF_Events tab URL
   const AUTO_REFRESH_MS = 60000;
   const STORAGE_KEY_ALERT_MINS = "ff_alert_lead_minutes";
   const STORAGE_KEY_SOUND_ON = "ff_alert_sound_enabled";
@@ -244,7 +245,7 @@
     errorMsg = "";
 
     try {
-      const url = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(TAB_NAME)}&_t=${Date.now()}`;
+      const url = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/export?format=csv&gid=${TAB_GID}&_t=${Date.now()}`;
       const res = await fetch(url, { cache: "no-store" });
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
@@ -266,10 +267,12 @@
 
       for (let i = 1; i < lines.length; i++) {
         const cols = parseCsvRow(lines[i]);
+        const date = cols[0] || "";
+        if (!date || date.toLowerCase() === "date") continue;
+
         const impact = normalizeImpact(cols[3]);
         if (impact !== "High" && impact !== "Medium") continue;
 
-        const date = cols[0] || "";
         const timeIst = normalizeTimeIst(cols[1]);
 
         const row = {
@@ -286,14 +289,31 @@
 
         const isAllDay = row.timeIst === "All Day";
         const eventBase = `${row.date}|${row.currency}|${row.event.toLowerCase()}`;
-        const key = `${eventBase}|${isAllDay ? "ALL_DAY" : row.timeIst}`;
+        const allDayKey = `${eventBase}|ALL_DAY`;
+        const morningKey = `${eventBase}|6:35 AM`;
+        const key = isAllDay ? allDayKey : `${eventBase}|${row.timeIst}`;
+
+        const existingCompanion = isAllDay
+          ? dedupMap.get(morningKey)
+          : row.timeIst === "6:35 AM"
+            ? dedupMap.get(allDayKey)
+            : null;
+
+        if (existingCompanion) {
+          row.actual = row.actual || existingCompanion.actual || "";
+          row.forecast = row.forecast || existingCompanion.forecast || "";
+          row.previous = row.previous || existingCompanion.previous || "";
+        }
 
         if (isAllDay) {
-          dedupMap.delete(`${eventBase}|6:35 AM`);
-        } else if (
-          row.timeIst === "6:35 AM" &&
-          dedupMap.has(`${eventBase}|ALL_DAY`)
-        ) {
+          dedupMap.delete(morningKey);
+        } else if (row.timeIst === "6:35 AM" && dedupMap.has(allDayKey)) {
+          dedupMap.set(allDayKey, {
+            ...dedupMap.get(allDayKey),
+            actual: dedupMap.get(allDayKey).actual || row.actual,
+            forecast: dedupMap.get(allDayKey).forecast || row.forecast,
+            previous: dedupMap.get(allDayKey).previous || row.previous
+          });
           continue;
         }
 
