@@ -6,6 +6,8 @@
   export let symbol = "XAU";
 
   let sourceSymbol = "";
+  let dataSourceName = "";
+  let dataSourceLink = "";
   let markPrice = null;
   let above = [];
   let below = [];
@@ -98,6 +100,8 @@
 
       if (data?.symbol) symbol = data.symbol;
       sourceSymbol = data?.sourceSymbol || "";
+      dataSourceName = data?.sourceName || data?.sourceExchange || "";
+      dataSourceLink = data?.sourceUrl || "";
       markPrice = Number.isFinite(Number(data?.markPrice)) ? Number(data.markPrice) : null;
 
       const rawAbove = Array.isArray(data?.above) ? data.above : [];
@@ -132,7 +136,7 @@
   });
 </script>
 
-<section class=" border border-zinc-700 bg-[#27272a] p-4 text-zinc-100 shadow-lg sm:p-6">
+<section class="rounded-xl border border-zinc-700 bg-[#27272a] p-4 text-zinc-100 shadow-lg sm:p-6">
   <!-- Header -->
   <header class="flex flex-wrap items-center justify-between gap-3">
     <div>
@@ -157,9 +161,29 @@
           </span>
         {/if}
       </div>
-      <p class="mt-1 text-xs text-zinc-400">
-        Estimated short and long liquidation clusters relative to live mark price.
-      </p>
+
+      <div class="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-zinc-400">
+        <span>Estimated short and long liquidation clusters relative to live mark price.</span>
+        {#if dataSourceName}
+          <span>•</span>
+          {#if dataSourceLink}
+            <a
+              href={dataSourceLink}
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900/80 px-2 py-0.5 font-medium text-zinc-200 transition hover:border-indigo-400 hover:text-indigo-300"
+            >
+              <span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+              <span>Source: {dataSourceName}</span>
+            </a>
+          {:else}
+            <span class="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900/80 px-2 py-0.5 font-medium text-zinc-200">
+              <span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+              <span>Source: {dataSourceName}</span>
+            </span>
+          {/if}
+        {/if}
+      </div>
     </div>
 
     <button

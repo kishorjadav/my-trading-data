@@ -71,6 +71,8 @@ async function fetchBinanceSnapshot(symbol) {
     snapshot: {
       symbol,
       source: "binance",
+      sourceName: "Binance Futures (fapi.binance.com)",
+      sourceUrl: `https://www.binance.com/en/futures/${symbol}`,
       markPrice,
       notionalBase: notionalBase > 0 ? notionalBase : 50_000_000,
       asks: Array.isArray(depthRes.data?.asks) ? depthRes.data.asks : [],
@@ -102,6 +104,8 @@ async function fetchBybitSnapshot(symbol) {
     snapshot: {
       symbol,
       source: "bybit",
+      sourceName: "Bybit Linear (api.bybit.com)",
+      sourceUrl: `https://www.bybit.com/trade/usdt/${symbol}`,
       markPrice,
       notionalBase,
       asks: [],
@@ -130,6 +134,8 @@ async function fetchOkxPaxgSnapshot() {
     snapshot: {
       symbol: "PAXG-USDT",
       source: "okx",
+      sourceName: "OKX Spot/Market (okx.com)",
+      sourceUrl: "https://www.okx.com/trade-spot/paxg-usdt",
       markPrice,
       notionalBase: volCcy24h > 0 ? volCcy24h * 0.5 : 50_000_000,
       asks: [],
@@ -228,7 +234,7 @@ export async function GET() {
         symbol: "XAU",
         above: [],
         below: [],
-        error: `Upstream blocked or unreachable from Vercel (${reasons.slice(0, 3).join("; ")})`
+        error: `Upstream blocked or unreachable (${reasons.slice(0, 3).join("; ")})`
       },
       { status: 502 }
     );
@@ -240,6 +246,8 @@ export async function GET() {
     symbol: "XAU",
     sourceSymbol: snapshot.symbol,
     sourceExchange: snapshot.source,
+    sourceName: snapshot.sourceName,
+    sourceUrl: snapshot.sourceUrl,
     markPrice: snapshot.markPrice,
     above,
     below,
