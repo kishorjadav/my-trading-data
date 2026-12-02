@@ -2,7 +2,7 @@
   import { onMount, onDestroy } from "svelte";
 
   const SHEET_ID = "1pYFPQVgCiLy6sNQAVaiHsIlsWDYfEMt__lb_nkblm_I";
-  const PAGE_SIZE = 20;
+  const PAGE_SIZE = 10;
   const AUTO_REFRESH_MS = 60000; // Check for new Google Sheet rows every 60 seconds
 
   // Persist alerted transitions across reloads so recent shifts trigger once even if caught 1–2 rows later

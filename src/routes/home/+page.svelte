@@ -53,10 +53,12 @@
  
 </section>
 
+<section >
 <section>
   <KeyLiquidationLevels />
 </section>
-<section>
+<section >
    <News/>
 </section>
 
+</section>
