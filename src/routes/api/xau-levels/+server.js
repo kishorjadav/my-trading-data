@@ -2,7 +2,24 @@ import { json } from "@sveltejs/kit";
 import { chromium as playwrightCore } from "playwright-core";
 import chromiumPkg from "@sparticuz/chromium";
 
-const COINPERPS_URL = "https://www.coinperps.com/gold-liquidation-heatmap";
+const SOURCES = {
+  XAU: {
+    symbol: "XAU",
+    label: "Gold (XAU)",
+    sourceName: "Coinperps Gold Heatmap",
+    sourceUrl: "https://www.coinperps.com/gold-liquidation-heatmap",
+    minPrice: 1500,
+    maxPrice: 15000
+  },
+  BTC: {
+    symbol: "BTC",
+    label: "Bitcoin (BTC)",
+    sourceName: "Coinperps BTC Heatmap",
+    sourceUrl: "https://www.coinperps.com/bitcoin-liquidation-heatmap",
+    minPrice: 15000,
+    maxPrice: 500000
+  }
+};
 
 function normalizeLine(raw) {
   return String(raw || "")
@@ -12,7 +29,10 @@ function normalizeLine(raw) {
     .trim();
 }
 
-export async function GET() {
+export async function GET({ url }) {
+  const rawSymbol = String(url.searchParams.get("symbol") || "XAU").toUpperCase();
+  const cfg = SOURCES[rawSymbol] || SOURCES.XAU;
+
   let browser;
 
   try {
@@ -38,7 +58,7 @@ export async function GET() {
     });
 
     const page = await context.newPage();
-    await page.goto(COINPERPS_URL, {
+    await page.goto(cfg.sourceUrl, {
       waitUntil: "domcontentloaded",
       timeout: 45000
     });
@@ -59,7 +79,12 @@ export async function GET() {
 
     return json({
       ok: true,
-      sourceUrl: COINPERPS_URL,
+      symbol: cfg.symbol,
+      label: cfg.label,
+      sourceName: cfg.sourceName,
+      sourceUrl: cfg.sourceUrl,
+      minPrice: cfg.minPrice,
+      maxPrice: cfg.maxPrice,
       fetchedAt: new Date().toISOString(),
       sectionLines
     });
@@ -67,8 +92,9 @@ export async function GET() {
     return json(
       {
         ok: false,
-        sourceUrl: COINPERPS_URL,
-        error: err instanceof Error ? err.message : "Failed to fetch Coinperps page"
+        symbol: cfg.symbol,
+        sourceUrl: cfg.sourceUrl,
+        error: err instanceof Error ? err.message : `Failed to fetch ${cfg.symbol} Coinperps page`
       },
       { status: 500 }
     );
