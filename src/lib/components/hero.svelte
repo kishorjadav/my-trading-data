@@ -50,6 +50,11 @@
   let lastSyncedAt = "";
   let pollTimer = null;
 
+  // Alert state
+  let alertsEnabled = true;
+  let activeAlert = null; // { coin, from, to, pcr, maxPain, time, id }
+  let lastAlertedSignature = "";
+
   function getTodayIST() {
     const now = new Date();
     const parts = new Intl.DateTimeFormat("en-CA", {
@@ -262,6 +267,94 @@
     };
   }
 
+  // Synthesize a clean chime via Web Audio API (no external sound files required)
+  function playAlertSound(direction) {
+    if (typeof window === "undefined") return;
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const now = ctx.currentTime;
+
+      const freqs = direction === "Buy" ? [587.33, 880] : [659.25, 440]; // Ascending for Buy, descending for Sell
+
+      freqs.forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "triangle";
+        osc.frequency.setValueAtTime(freq, now + idx * 0.16);
+
+        gain.gain.setValueAtTime(0.0001, now + idx * 0.16);
+        gain.gain.exponentialRampToValueAtTime(0.22, now + idx * 0.16 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.16 + 0.34);
+
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + idx * 0.16);
+        osc.stop(now + idx * 0.16 + 0.36);
+      });
+    } catch {
+      // Ignore if browser blocks autoplay audio before first user gesture
+    }
+  }
+
+  function sendBrowserNotification(alertObj) {
+    if (typeof window === "undefined" || !("Notification" in window)) return;
+    if (Notification.permission === "granted") {
+      new Notification(`${alertObj.coin} Trend Alert: ${alertObj.to.toUpperCase()}`, {
+        body: `Changed from Neutral → ${alertObj.to.toUpperCase()} at ${alertObj.time} (PCR: ${alertObj.pcr}, Max Pain: ${alertObj.maxPain})`,
+        tag: alertObj.id
+      });
+    }
+  }
+
+  async function toggleAlerts() {
+    alertsEnabled = !alertsEnabled;
+    if (
+      alertsEnabled &&
+      typeof window !== "undefined" &&
+      "Notification" in window &&
+      Notification.permission === "default"
+    ) {
+      try {
+        await Notification.requestPermission();
+      } catch {
+        // Permission prompt dismissed
+      }
+    }
+  }
+
+  // Checks if the latest row transitioned from Neutral -> Buy or Neutral -> Sell
+  function evaluateTrendTransition(coin, sortedRows) {
+    if (!alertsEnabled || !Array.isArray(sortedRows) || sortedRows.length < 2) return;
+
+    const latest = sortedRows[0]; // Newest row (order by A desc)
+    const previous = sortedRows[1]; // Immediately preceding row
+
+    const prevLabel = previous?.trend?.label;
+    const currLabel = latest?.trend?.label;
+
+    if (prevLabel === "Neutral" && (currLabel === "Buy" || currLabel === "Sell")) {
+      const signature = `${coin}__${latest.dateKey}__${latest.timeFormatted}__${currLabel}`;
+      if (signature === lastAlertedSignature) return;
+
+      lastAlertedSignature = signature;
+      activeAlert = {
+        id: signature,
+        coin,
+        from: "Neutral",
+        to: currLabel,
+        pcr: latest.pcr,
+        maxPain: latest.maxPain,
+        time: latest.timeFormatted,
+        date: latest.dateShort
+      };
+
+      playAlertSound(currLabel);
+      sendBrowserNotification(activeAlert);
+    }
+  }
+
   // Finds the single nearest row per date for each target time within MAX_TIME_DIFF_MINUTES
   function buildHighlightedRowKeys(sourceRows) {
     const matchedKeys = new Set();
@@ -408,6 +501,7 @@
       allFilteredRows = parsedRows;
       highlightedKeys = buildHighlightedRowKeys(parsedRows);
       applyPageSlice(allFilteredRows, page);
+      evaluateTrendTransition(coin, parsedRows);
       lastSyncedAt = formatSyncTime12Hr(new Date());
       error = "";
     } catch (err) {
@@ -425,6 +519,7 @@
   function switchCoin(coin) {
     if (selectedCoin === coin) return;
     selectedCoin = coin;
+    activeAlert = null;
     resetTableState();
     fetchAndFilterData(coin, selectedMonth, selectedDate, 1);
   }
@@ -459,6 +554,15 @@
   }
 
   onMount(() => {
+    if (
+      alertsEnabled &&
+      typeof window !== "undefined" &&
+      "Notification" in window &&
+      Notification.permission === "default"
+    ) {
+      Notification.requestPermission().catch(() => {});
+    }
+
     fetchAndFilterData(selectedCoin, selectedMonth, selectedDate, 1);
 
     pollTimer = setInterval(() => {
@@ -485,6 +589,42 @@
 
 <main class="bg-[#27272a] py-4 sm:py-6">
   <div class="mx-auto max-w-7xl px-3 sm:px-6 lg:px-8">
+    <!-- Trend Transition Alert Banner -->
+    {#if activeAlert}
+      <div
+        role="alert"
+        class="mb-4 flex flex-col gap-3 rounded-lg border px-4 py-3 shadow-lg sm:flex-row sm:items-center sm:justify-between {activeAlert.to === 'Buy'
+          ? 'border-purple-400/50 bg-purple-950/50 text-purple-100'
+          : 'border-pink-400/50 bg-pink-950/50 text-pink-100'}"
+      >
+        <div class="flex items-start gap-3 sm:items-center">
+          <span
+            class="mt-0.5 inline-flex h-2.5 w-2.5 shrink-0 rounded-full animate-ping sm:mt-0 {activeAlert.to === 'Buy'
+              ? 'bg-purple-400'
+              : 'bg-pink-400'}"
+          />
+          <div class="text-xs sm:text-sm">
+            <span class="font-bold tracking-wide uppercase">
+              {activeAlert.coin} Trend Shift: Neutral → {activeAlert.to.toUpperCase()}
+            </span>
+            <span class="mt-0.5 block text-zinc-300 sm:mt-0 sm:ml-2 sm:inline">
+              at <strong class="font-mono">{activeAlert.time}</strong> ({activeAlert.date}) ·
+              PCR: <strong class="font-mono">{activeAlert.pcr}</strong> ·
+              Max Pain: <strong class="font-mono">{activeAlert.maxPain}</strong>
+            </span>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          on:click={() => (activeAlert = null)}
+          class="self-end rounded-md border border-white/15 bg-black/25 px-2.5 py-1 text-xs font-semibold text-zinc-200 transition hover:bg-black/45 sm:self-auto"
+        >
+          Dismiss
+        </button>
+      </div>
+    {/if}
+
     <!-- Top Header & Coin/Action Controls -->
     <div class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
       <div class="min-w-0 flex-1">
@@ -523,6 +663,19 @@
           XAUT
         </button>
 
+        <!-- Alert Toggle Button -->
+        <button
+          type="button"
+          on:click={toggleAlerts}
+          title={alertsEnabled ? "Trend shift alerts active" : "Trend shift alerts muted"}
+          class="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md border px-3 py-2 text-xs font-semibold shadow-sm transition sm:text-sm {alertsEnabled
+            ? 'border-amber-400/50 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+            : 'border-zinc-700 bg-zinc-900 text-zinc-400 hover:border-zinc-600 hover:text-zinc-200'}"
+        >
+          <span>{alertsEnabled ? "🔔" : "🔕"}</span>
+          <span class="hidden sm:inline">{alertsEnabled ? "Alerts On" : "Muted"}</span>
+        </button>
+
         <button
           type="button"
           on:click={() =>
@@ -531,7 +684,7 @@
           disabled={loading}
           title="Refresh Now"
           aria-label="Refresh Now"
-          class="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md border border-zinc-700 bg-zinc-900 p-2 text-zinc-200 shadow-sm transition hover:border-emerald-300 hover:bg-emerld-500/20 hover:text-emerald-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400 disabled:cursor-not-allowed disabled:opacity-60"
+          class="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md border border-zinc-700 bg-zinc-900 p-2 text-zinc-200 shadow-sm transition hover:border-emerald-300 hover:bg-emerald-500/20 hover:text-emerald-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400 disabled:cursor-not-allowed disabled:opacity-60"
         >
           <svg
             xmlns="http://www.w3.org/2000/svg"
@@ -647,7 +800,7 @@
               <tbody class="divide-y divide-zinc-700/80 bg-[#27272a]">
                 {#each rows as r}
                   <tr class="divide-x divide-zinc-700/60 transition hover:bg-zinc-900/50 {getRowHighlight(r)}">
-                    <td class="py-3 pr-2 pl-3 text-xs font-medium whitespace-nowrap  tabular-nums sm:py-4 sm:pr-3 sm:pl-6 sm:text-sm {getRowHighlight(r)? getRowHighlight(r): "text-zinc-200"}">
+                    <td class="py-3 pr-2 pl-3 text-xs font-medium whitespace-nowrap tabular-nums sm:py-4 sm:pr-3 sm:pl-6 sm:text-sm {getRowHighlight(r) ? getRowHighlight(r) : 'text-zinc-200'}">
                       {r.timeFormatted}
                     </td>
                     <td class="px-2 py-3 text-xs whitespace-nowrap text-zinc-100 tabular-nums sm:px-3 sm:py-4 sm:text-sm">
@@ -660,7 +813,7 @@
                       {r.pcr}
                     </td>
                     <td class="px-2 py-3 text-center text-xs whitespace-nowrap sm:px-3 sm:py-4 sm:text-sm">
-                      <span class={r.trend.badgeClass}>{r.trend.label} </span>
+                      <span class={r.trend.badgeClass}>{r.trend.label}</span>
                     </td>
                     <td class="py-3 pr-3 pl-2 text-right text-xs font-semibold whitespace-nowrap text-white tabular-nums sm:py-4 sm:pr-6 sm:pl-3 sm:text-sm">
                       {r.maxPain}
@@ -718,8 +871,6 @@
   </div>
 </main>
 
-
-
 <style>
   .custom-scrollbar {
     scrollbar-width: thin;
@@ -748,5 +899,3 @@
     background: #18181b;
   }
 </style>
-
-

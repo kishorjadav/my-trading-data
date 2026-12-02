@@ -340,9 +340,10 @@
             LIVE
           </span>
         </div>
-        <p class="text-xs text-zinc-400">
+        
+        <span class="text-xs text-zinc-400">
           Vertical price-ordered short &amp; long liquidation magnets · {ASSETS[activeSymbol].pair}
-        </p>
+        </span>
       </div>
     </div>
 
