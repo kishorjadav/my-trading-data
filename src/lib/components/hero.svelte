@@ -5,6 +5,10 @@
   const PAGE_SIZE = 20;
   const AUTO_REFRESH_MS = 60000; // Check for new Google Sheet rows every 60 seconds
 
+  // Persist alerted transitions across reloads so recent shifts trigger once even if caught 1–2 rows later
+  const ALERT_STORAGE_KEY = "pcr_last_alerted_signatures_v1";
+  const ALERT_MAX_AGE_MS = 2 * 60 * 60 * 1000; // Catch any shift that happened in the last 2 hours
+
   // Target times in minutes from midnight (IST)
   // 5:30am (330), 6:30am (390), 10:30am (630), 2:30pm (870), 5:30pm (1050), 9:30pm (1290)
   const TARGET_MINUTES = [
@@ -52,8 +56,7 @@
 
   // Alert state
   let alertsEnabled = true;
-  let activeAlert = null; // { coin, from, to, pcr, maxPain, time, id }
-  let lastAlertedSignature = "";
+  let activeAlert = null; // { coin, from, to, pcr, maxPain, time, date, id }
 
   function getTodayIST() {
     const now = new Date();
@@ -267,6 +270,28 @@
     };
   }
 
+  function hasAlreadyAlerted(signature) {
+    if (typeof localStorage === "undefined") return false;
+    try {
+      const map = JSON.parse(localStorage.getItem(ALERT_STORAGE_KEY) || "{}");
+      return Boolean(map[signature]);
+    } catch {
+      return false;
+    }
+  }
+
+  function markAsAlerted(signature) {
+    if (typeof localStorage === "undefined") return;
+    try {
+      const map = JSON.parse(localStorage.getItem(ALERT_STORAGE_KEY) || "{}");
+      map[signature] = Date.now();
+      const trimmed = Object.fromEntries(Object.entries(map).slice(-30));
+      localStorage.setItem(ALERT_STORAGE_KEY, JSON.stringify(trimmed));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
   // Synthesize a clean chime via Web Audio API (no external sound files required)
   function playAlertSound(direction) {
     if (typeof window === "undefined") return;
@@ -276,7 +301,7 @@
       const ctx = new AudioCtx();
       const now = ctx.currentTime;
 
-      const freqs = direction === "Buy" ? [587.33, 880] : [659.25, 440]; // Ascending for Buy, descending for Sell
+      const freqs = direction === "Buy" ? [587.33, 880] : [659.25, 440];
 
       freqs.forEach((freq, idx) => {
         const osc = ctx.createOscillator();
@@ -324,34 +349,43 @@
     }
   }
 
-  // Checks if the latest row transitioned from Neutral -> Buy or Neutral -> Sell
+  // Scans newest-first rows within ALERT_MAX_AGE_MS for the latest Neutral -> Buy or Neutral -> Sell shift
   function evaluateTrendTransition(coin, sortedRows) {
     if (!alertsEnabled || !Array.isArray(sortedRows) || sortedRows.length < 2) return;
 
-    const latest = sortedRows[0]; // Newest row (order by A desc)
-    const previous = sortedRows[1]; // Immediately preceding row
+    const nowMs = Date.now();
 
-    const prevLabel = previous?.trend?.label;
-    const currLabel = latest?.trend?.label;
+    for (let i = 0; i < sortedRows.length - 1; i++) {
+      const newer = sortedRows[i];
+      const older = sortedRows[i + 1];
 
-    if (prevLabel === "Neutral" && (currLabel === "Buy" || currLabel === "Sell")) {
-      const signature = `${coin}__${latest.dateKey}__${latest.timeFormatted}__${currLabel}`;
-      if (signature === lastAlertedSignature) return;
+      if (newer.timestampMs && nowMs - newer.timestampMs > ALERT_MAX_AGE_MS) {
+        break;
+      }
 
-      lastAlertedSignature = signature;
-      activeAlert = {
-        id: signature,
-        coin,
-        from: "Neutral",
-        to: currLabel,
-        pcr: latest.pcr,
-        maxPain: latest.maxPain,
-        time: latest.timeFormatted,
-        date: latest.dateShort
-      };
+      const prevLabel = older?.trend?.label;
+      const currLabel = newer?.trend?.label;
 
-      playAlertSound(currLabel);
-      sendBrowserNotification(activeAlert);
+      if (prevLabel === "Neutral" && (currLabel === "Buy" || currLabel === "Sell")) {
+        const signature = `${coin}__${newer.dateKey}__${newer.timeFormatted}__${currLabel}`;
+        if (hasAlreadyAlerted(signature)) return;
+
+        markAsAlerted(signature);
+        activeAlert = {
+          id: signature,
+          coin,
+          from: "Neutral",
+          to: currLabel,
+          pcr: newer.pcr,
+          maxPain: newer.maxPain,
+          time: newer.timeFormatted,
+          date: newer.dateShort
+        };
+
+        playAlertSound(currLabel);
+        sendBrowserNotification(activeAlert);
+        return;
+      }
     }
   }
 
@@ -432,7 +466,6 @@
 
       const csvText = (await res.text()).trim();
 
-      // Guard against Google gviz error or HTML fallback payloads
       if (
         !csvText ||
         csvText.includes("google.visualization.Query.setResponse") ||
@@ -465,7 +498,6 @@
           const dateKey = toIsoDateKey(dt);
           if (!dateKey) return null;
 
-          // Ensure row belongs to the selected month (prevents gviz fallback sheet leaks)
           if (expectedYearMonth && !dateKey.startsWith(expectedYearMonth)) {
             return null;
           }
@@ -481,6 +513,7 @@
           return {
             rowKey: `${dateKey}__${rawTs}__${index}`,
             dateKey,
+            timestampMs: dt.getTime(),
             minutesFromMidnight: getMinutesFromMidnight(dt),
             dateFull,
             dateShort,
@@ -554,23 +587,13 @@
   }
 
   onMount(() => {
-    if (
-      alertsEnabled &&
-      typeof window !== "undefined" &&
-      "Notification" in window &&
-      Notification.permission === "default"
-    ) {
-      Notification.requestPermission().catch(() => {});
-    }
-
     fetchAndFilterData(selectedCoin, selectedMonth, selectedDate, 1);
 
+    // Poll even when tab is in the background so browser notifications fire on time
     pollTimer = setInterval(() => {
-      if (document.visibilityState === "visible") {
-        fetchAndFilterData(selectedCoin, selectedMonth, selectedDate, currentPage, {
-          silent: true
-        });
-      }
+      fetchAndFilterData(selectedCoin, selectedMonth, selectedDate, currentPage, {
+        silent: true
+      });
     }, AUTO_REFRESH_MS);
   });
 
@@ -870,6 +893,7 @@
     </div>
   </div>
 </main>
+
 
 <style>
   .custom-scrollbar {
