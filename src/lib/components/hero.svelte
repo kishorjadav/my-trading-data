@@ -54,9 +54,10 @@
   let lastSyncedAt = "";
   let pollTimer = null;
 
-  // Alert state
+  // Alert & Audio state
   let alertsEnabled = true;
   let activeAlert = null; // { coin, from, to, pcr, maxPain, time, date, id }
+  let sharedAudioCtx = null;
 
   function getTodayIST() {
     const now = new Date();
@@ -292,15 +293,31 @@
     }
   }
 
-  // Synthesize a clean chime via Web Audio API (no external sound files required)
-  function playAlertSound(direction) {
-    if (typeof window === "undefined") return;
-    try {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      const now = ctx.currentTime;
+  function unlockAudioContext() {
+    if (typeof window === "undefined") return null;
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
 
+    if (!sharedAudioCtx) {
+      sharedAudioCtx = new AudioCtx();
+    }
+    if (sharedAudioCtx.state === "suspended") {
+      sharedAudioCtx.resume().catch(() => {});
+    }
+    return sharedAudioCtx;
+  }
+
+  // Synthesize a clean chime via a persistent, unlocked Web Audio API context
+  async function playAlertSound(direction) {
+    try {
+      const ctx = unlockAudioContext();
+      if (!ctx) return;
+
+      if (ctx.state === "suspended") {
+        await ctx.resume();
+      }
+
+      const now = ctx.currentTime;
       const freqs = direction === "Buy" ? [587.33, 880] : [659.25, 440];
 
       freqs.forEach((freq, idx) => {
@@ -310,7 +327,7 @@
         osc.frequency.setValueAtTime(freq, now + idx * 0.16);
 
         gain.gain.setValueAtTime(0.0001, now + idx * 0.16);
-        gain.gain.exponentialRampToValueAtTime(0.22, now + idx * 0.16 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.28, now + idx * 0.16 + 0.02);
         gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.16 + 0.34);
 
         osc.connect(gain);
@@ -318,8 +335,8 @@
         osc.start(now + idx * 0.16);
         osc.stop(now + idx * 0.16 + 0.36);
       });
-    } catch {
-      // Ignore if browser blocks autoplay audio before first user gesture
+    } catch (err) {
+      console.warn("Alert audio blocked until user interacts with page:", err);
     }
   }
 
@@ -335,16 +352,20 @@
 
   async function toggleAlerts() {
     alertsEnabled = !alertsEnabled;
-    if (
-      alertsEnabled &&
-      typeof window !== "undefined" &&
-      "Notification" in window &&
-      Notification.permission === "default"
-    ) {
-      try {
-        await Notification.requestPermission();
-      } catch {
-        // Permission prompt dismissed
+    if (alertsEnabled) {
+      unlockAudioContext();
+      playAlertSound("Buy");
+
+      if (
+        typeof window !== "undefined" &&
+        "Notification" in window &&
+        Notification.permission === "default"
+      ) {
+        try {
+          await Notification.requestPermission();
+        } catch {
+          // Permission prompt dismissed
+        }
       }
     }
   }
@@ -587,6 +608,9 @@
   }
 
   onMount(() => {
+    window.addEventListener("pointerdown", unlockAudioContext, { passive: true });
+    window.addEventListener("keydown", unlockAudioContext, { passive: true });
+
     fetchAndFilterData(selectedCoin, selectedMonth, selectedDate, 1);
 
     // Poll even when tab is in the background so browser notifications fire on time
@@ -598,8 +622,13 @@
   });
 
   onDestroy(() => {
-    if (pollTimer) {
-      clearInterval(pollTimer);
+    if (pollTimer) clearInterval(pollTimer);
+    if (typeof window !== "undefined") {
+      window.removeEventListener("pointerdown", unlockAudioContext);
+      window.removeEventListener("keydown", unlockAudioContext);
+    }
+    if (sharedAudioCtx) {
+      sharedAudioCtx.close().catch(() => {});
     }
   });
 
@@ -893,7 +922,6 @@
     </div>
   </div>
 </main>
-
 
 <style>
   .custom-scrollbar {
