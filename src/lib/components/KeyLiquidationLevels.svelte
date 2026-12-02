@@ -409,14 +409,14 @@
             <div>
               <div class="flex items-center gap-2">
                 <span class="text-sm font-bold text-zinc-100">{asset.pair}</span>
-                <a
+                <p
                   href={asset.sourceUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                   class="text-[11px] text-zinc-400 transition hover:text-amber-300"
                 >
                   {asset.sourceName} ↗
-                </a>
+              </p>
               </div>
               {#if book.updatedAt}
                 <span class="font-mono text-[10px] text-zinc-500">Updated {formatTime(book.updatedAt)}</span>
