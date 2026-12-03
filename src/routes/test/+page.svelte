@@ -8,7 +8,7 @@
   // Persist alerted transitions across reloads so recent shifts trigger once even if caught 1–2 rows later
   const ALERT_STORAGE_KEY = "pcr_last_alerted_signatures_v1";
   const ALERT_MAX_AGE_MS = 2 * 60 * 60 * 1000; // Catch any shift that happened in the last 2 hours
-  const TRIGGER_FROM_LABELS = new Set(["Neutral", "-"]);
+  const TRIGGER_FROM_LABELS = new Set(["Neutral", "-", "Buy", "Sell"]);
   const TRIGGER_TO_LABELS = new Set(["Buy", "Sell"]);
 
   // Session window definitions relative to chosen date D:
@@ -80,7 +80,7 @@
   let lastSyncedAt = "";
   let pollTimer = null;
 
-  // Latest (- / Neutral -> Buy / Sell) transition snapshots inside each session window
+  // Latest (-> Buy / Sell) transition snapshots inside each session window
   let xautSessionTrend = null; // { trend, from, time, date, pcr, windowLabel } | null
   let btcSessionTrend = null;  // { trend, from, time, date, pcr, windowLabel } | null
 
@@ -399,8 +399,8 @@
   }
 
   // Finds the most recent transition inside [startMs, endMs] where trend changed
-  // from ("-" or "Neutral") into ("Buy" or "Sell"). Falls back to the latest row
-  // inside [startMs, endMs] if no transition has occurred yet in the window.
+  // from any state (Neutral / - / Buy / Sell) into ("Buy" or "Sell"). Falls back
+  // to the latest row inside [startMs, endMs] if no transition occurred yet.
   function pickLatestInRange(sortedNewestFirstRows, startMs, endMs, windowLabel) {
     let fallbackLatest = null;
 
@@ -425,7 +425,13 @@
       const prevLabel = prev?.trend?.label;
       const currLabel = curr?.trend?.label;
 
-      if (TRIGGER_FROM_LABELS.has(prevLabel) && TRIGGER_TO_LABELS.has(currLabel)) {
+      if (
+        prevLabel &&
+        currLabel &&
+        prevLabel !== currLabel &&
+        TRIGGER_FROM_LABELS.has(prevLabel) &&
+        TRIGGER_TO_LABELS.has(currLabel)
+      ) {
         return {
           trend: curr.trend,
           from: prevLabel,
@@ -603,7 +609,7 @@
     }
   }
 
-  // Scans newest-first rows within ALERT_MAX_AGE_MS for Neutral/- -> Buy/Sell shifts
+  // Scans newest-first rows within ALERT_MAX_AGE_MS for shifts into Buy/Sell
   function evaluateTrendTransition(coin, sortedRows) {
     if (!alertsEnabled || !Array.isArray(sortedRows) || sortedRows.length < 2) return;
 
@@ -620,7 +626,13 @@
       const prevLabel = older?.trend?.label;
       const currLabel = newer?.trend?.label;
 
-      if (TRIGGER_FROM_LABELS.has(prevLabel) && TRIGGER_TO_LABELS.has(currLabel)) {
+      if (
+        prevLabel &&
+        currLabel &&
+        prevLabel !== currLabel &&
+        TRIGGER_FROM_LABELS.has(prevLabel) &&
+        TRIGGER_TO_LABELS.has(currLabel)
+      ) {
         const signature = `${coin}__${newer.dateKey}__${newer.timeFormatted}__${prevLabel}__${currLabel}`;
         if (hasAlreadyAlerted(signature)) return;
 
