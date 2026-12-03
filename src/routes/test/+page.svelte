@@ -8,32 +8,8 @@
   // Persist alerted transitions across reloads so recent shifts trigger once even if caught 1–2 rows later
   const ALERT_STORAGE_KEY = "pcr_last_alerted_signatures_v1";
   const ALERT_MAX_AGE_MS = 2 * 60 * 60 * 1000; // Catch any shift that happened in the last 2 hours
-  const TRIGGER_FROM_LABELS = new Set(["Neutral", "-", "Buy", "Sell"]);
+  const TRIGGER_FROM_LABELS = new Set(["Neutral", "-"]);
   const TRIGGER_TO_LABELS = new Set(["Buy", "Sell"]);
-
-  // Session window definitions relative to chosen date D:
-  // Today:
-  //   BTC:  (D - 1) 5:30 PM (17:30) -> D 5:29:59.999 PM (17:29)
-  //   XAUT: (D - 1) 9:30 PM (21:30) -> D 9:29:59.999 PM (21:29)
-  // Past date:
-  //   BTC:  (D - 1) 5:30 PM (17:30) -> D 9:29:59.999 PM (21:29)
-  //   XAUT: (D - 1) 9:30 PM (21:30) -> D 9:29:59.999 PM (21:29)
-  const BTC_SESSION = {
-    startHour: 17,
-    startMin: 30,
-    todayEndHour: 17,
-    todayEndMin: 29,
-    pastEndHour: 21,
-    pastEndMin: 29
-  };
-  const XAUT_SESSION = {
-    startHour: 21,
-    startMin: 30,
-    todayEndHour: 21,
-    todayEndMin: 29,
-    pastEndHour: 21,
-    pastEndMin: 29
-  };
 
   // Target times in minutes from midnight (IST)
   // 5:30am (330), 6:30am (390), 10:30am (630), 2:30pm (870), 5:30pm (1050), 9:30pm (1290)
@@ -79,10 +55,6 @@
   let error = "";
   let lastSyncedAt = "";
   let pollTimer = null;
-
-  // Latest (-> Buy / Sell) transition snapshots inside each session window
-  let xautSessionTrend = null; // { trend, from, time, date, pcr, windowLabel } | null
-  let btcSessionTrend = null;  // { trend, from, time, date, pcr, windowLabel } | null
 
   // Alert & Audio state
   let alertsEnabled = true;
@@ -132,37 +104,6 @@
     const month = parts.find((p) => p.type === "month")?.value;
     const year = parts.find((p) => p.type === "year")?.value;
     return `${month}_${year}`;
-  }
-
-  function formatHourMin12Hr(hour24, min) {
-    const ampm = hour24 >= 12 ? "PM" : "AM";
-    let h12 = hour24 % 12;
-    if (h12 === 0) h12 = 12;
-    return `${h12}:${String(min).padStart(2, "0")} ${ampm}`;
-  }
-
-  // Builds [startMs, endMs] for chosen date D:
-  // - If D is today (or empty): start = (D - 1) startHour:startMin, end = D todayEndHour:todayEndMin:59.999
-  // - If D is a past date:    start = (D - 1) startHour:startMin, end = D pastEndHour:pastEndMin:59.999
-  function getRollingSessionRangeMs(chosenDateIso, cfg) {
-    const todayIso = getTodayIST();
-    const baseIso = chosenDateIso || todayIso;
-    const isToday = baseIso === todayIso;
-
-    const [dy, dm, dd] = baseIso.split("-").map(Number);
-    const endHour = isToday ? cfg.todayEndHour : cfg.pastEndHour;
-    const endMin = isToday ? cfg.todayEndMin : cfg.pastEndMin;
-
-    const startDt = new Date(dy, dm - 1, dd - 1, cfg.startHour, cfg.startMin, 0, 0);
-    const endDt = new Date(dy, dm - 1, dd, endHour, endMin, 59, 999);
-
-    return {
-      startMs: startDt.getTime(),
-      endMs: endDt.getTime(),
-      startDateIso: toIsoDateKey(startDt),
-      endDateIso: toIsoDateKey(endDt),
-      windowLabel: `${formatHourMin12Hr(cfg.startHour, cfg.startMin)} → ${formatHourMin12Hr(endHour, endMin)} IST`
-    };
   }
 
   // Converts "Dec_2026" -> "2026-12"
@@ -332,184 +273,6 @@
     };
   }
 
-  async function fetchSheetRowsForMonth(coin, monthSuffix) {
-    const tabName = `${coin}_${monthSuffix}`;
-    const expectedYearMonth = monthSuffixToYearMonth(monthSuffix);
-    const tqQuery = "select A, D, E, F, G order by A desc";
-    const url = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(tabName)}&tq=${encodeURIComponent(tqQuery)}&_t=${Date.now()}`;
-
-    const res = await fetch(url, { cache: "no-store" });
-    if (!res.ok) {
-      throw new Error(`Failed to fetch ${tabName} (HTTP ${res.status})`);
-    }
-
-    const csvText = (await res.text()).trim();
-    if (
-      !csvText ||
-      csvText.includes("google.visualization.Query.setResponse") ||
-      /^<!doctype html/i.test(csvText)
-    ) {
-      return [];
-    }
-
-    const lines = csvText
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(Boolean);
-    const dataLines =
-      lines.length > 0 && lines[0].toLowerCase().includes("timestamp")
-        ? lines.slice(1)
-        : lines;
-
-    const parsed = [];
-    for (let index = 0; index < dataLines.length; index++) {
-      const cols = parseCsvLine(dataLines[index]);
-      const rawTs = cols[0] || "";
-      const dt = parseTimestampToDate(rawTs);
-      if (!dt) continue;
-
-      const dateKey = toIsoDateKey(dt);
-      if (!dateKey) continue;
-      if (expectedYearMonth && !dateKey.startsWith(expectedYearMonth)) continue;
-
-      const totCallsM = cols[1] || "";
-      const totPutsM = cols[2] || "";
-      if (!hasValidCallsAndPuts(totCallsM, totPutsM)) continue;
-
-      const { dateFull, dateShort, timeFormatted } = splitDateAndTime12Hr(rawTs);
-      const pcrVal = cols[3] || "";
-
-      parsed.push({
-        rowKey: `${dateKey}__${rawTs}__${index}`,
-        dateKey,
-        timestampMs: dt.getTime(),
-        minutesFromMidnight: getMinutesFromMidnight(dt),
-        dateFull,
-        dateShort,
-        timeFormatted,
-        totCallsM,
-        totPutsM,
-        pcr: pcrVal,
-        trend: getTrendInfo(pcrVal),
-        maxPain: cols[4] || ""
-      });
-    }
-
-    return parsed;
-  }
-
-  // Finds the most recent transition inside [startMs, endMs] where trend changed
-  // from any state (Neutral / - / Buy / Sell) into ("Buy" or "Sell"). Falls back
-  // to the latest row inside [startMs, endMs] if no transition occurred yet.
-  function pickLatestInRange(sortedNewestFirstRows, startMs, endMs, windowLabel) {
-    let fallbackLatest = null;
-
-    for (let i = 0; i < sortedNewestFirstRows.length; i++) {
-      const curr = sortedNewestFirstRows[i];
-      if (curr.timestampMs < startMs || curr.timestampMs > endMs) {
-        continue;
-      }
-
-      if (!fallbackLatest) {
-        fallbackLatest = {
-          trend: curr.trend,
-          from: null,
-          time: curr.timeFormatted,
-          date: curr.dateShort,
-          pcr: curr.pcr,
-          windowLabel
-        };
-      }
-
-      const prev = sortedNewestFirstRows[i + 1];
-      const prevLabel = prev?.trend?.label;
-      const currLabel = curr?.trend?.label;
-
-      if (
-        prevLabel &&
-        currLabel &&
-        prevLabel !== currLabel &&
-        TRIGGER_FROM_LABELS.has(prevLabel) &&
-        TRIGGER_TO_LABELS.has(currLabel)
-      ) {
-        return {
-          trend: curr.trend,
-          from: prevLabel,
-          time: curr.timeFormatted,
-          date: curr.dateShort,
-          pcr: curr.pcr,
-          windowLabel
-        };
-      }
-    }
-
-    return fallbackLatest;
-  }
-
-  async function computeSessionTrendForCoin(coin, sessionCfg, chosenDateIso, loadedMonthSuffix, loadedRows) {
-    const { startMs, endMs, startDateIso, endDateIso, windowLabel } = getRollingSessionRangeMs(
-      chosenDateIso,
-      sessionCfg
-    );
-
-    const neededMonths = new Set([
-      getMonthSuffixFromIsoDate(startDateIso),
-      getMonthSuffixFromIsoDate(endDateIso)
-    ]);
-
-    const pool = [];
-    if (neededMonths.has(loadedMonthSuffix)) {
-      pool.push(...loadedRows);
-      neededMonths.delete(loadedMonthSuffix);
-    }
-
-    for (const monthToFetch of neededMonths) {
-      try {
-        const extraRows = await fetchSheetRowsForMonth(coin, monthToFetch);
-        pool.push(...extraRows);
-      } catch {
-        // Ignore if adjacent month tab doesn't exist
-      }
-    }
-
-    pool.sort((a, b) => b.timestampMs - a.timestampMs);
-    return pickLatestInRange(pool, startMs, endMs, windowLabel);
-  }
-
-  async function refreshSessionTrends(chosenDateIso, activeCoin, activeMonthSuffix, activeRows) {
-    try {
-      if (activeCoin === "BTC") {
-        const [btcSnap, xautMonthRows] = await Promise.all([
-          computeSessionTrendForCoin("BTC", BTC_SESSION, chosenDateIso, activeMonthSuffix, activeRows),
-          fetchSheetRowsForMonth("XAUT", activeMonthSuffix)
-        ]);
-        btcSessionTrend = btcSnap;
-        xautSessionTrend = await computeSessionTrendForCoin(
-          "XAUT",
-          XAUT_SESSION,
-          chosenDateIso,
-          activeMonthSuffix,
-          xautMonthRows
-        );
-      } else {
-        const [xautSnap, btcMonthRows] = await Promise.all([
-          computeSessionTrendForCoin("XAUT", XAUT_SESSION, chosenDateIso, activeMonthSuffix, activeRows),
-          fetchSheetRowsForMonth("BTC", activeMonthSuffix)
-        ]);
-        xautSessionTrend = xautSnap;
-        btcSessionTrend = await computeSessionTrendForCoin(
-          "BTC",
-          BTC_SESSION,
-          chosenDateIso,
-          activeMonthSuffix,
-          btcMonthRows
-        );
-      }
-    } catch {
-      // Keep last known snapshot on transient fetch error
-    }
-  }
-
   function hasAlreadyAlerted(signature) {
     if (typeof localStorage === "undefined") return false;
     try {
@@ -609,7 +372,7 @@
     }
   }
 
-  // Scans newest-first rows within ALERT_MAX_AGE_MS for shifts into Buy/Sell
+  // Scans newest-first rows within ALERT_MAX_AGE_MS for Neutral/- -> Buy/Sell shifts
   function evaluateTrendTransition(coin, sortedRows) {
     if (!alertsEnabled || !Array.isArray(sortedRows) || sortedRows.length < 2) return;
 
@@ -626,13 +389,7 @@
       const prevLabel = older?.trend?.label;
       const currLabel = newer?.trend?.label;
 
-      if (
-        prevLabel &&
-        currLabel &&
-        prevLabel !== currLabel &&
-        TRIGGER_FROM_LABELS.has(prevLabel) &&
-        TRIGGER_TO_LABELS.has(currLabel)
-      ) {
+      if (TRIGGER_FROM_LABELS.has(prevLabel) && TRIGGER_TO_LABELS.has(currLabel)) {
         const signature = `${coin}__${newer.dateKey}__${newer.timeFormatted}__${prevLabel}__${currLabel}`;
         if (hasAlreadyAlerted(signature)) return;
 
@@ -719,21 +476,90 @@
     }
 
     try {
-      const monthRows = await fetchSheetRowsForMonth(coin, monthSuffix);
+      const tabName = `${coin}_${monthSuffix}`;
+      const expectedYearMonth = monthSuffixToYearMonth(monthSuffix);
+      const tqQuery = "select A, D, E, F, G order by A desc";
+      const cacheBust = Date.now();
+      const url = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(tabName)}&tq=${encodeURIComponent(tqQuery)}&_t=${cacheBust}`;
 
-      const filteredByDate = monthRows.filter((item) => {
-        if (!dateIso) return true;
-        return item.dateKey === dateIso;
-      });
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) {
+        throw new Error(`Failed to fetch ${tabName} (HTTP ${res.status})`);
+      }
 
-      allFilteredRows = filteredByDate;
-      highlightedKeys = buildHighlightedRowKeys(filteredByDate);
+      const csvText = (await res.text()).trim();
+
+      if (
+        !csvText ||
+        csvText.includes("google.visualization.Query.setResponse") ||
+        /^<!doctype html/i.test(csvText)
+      ) {
+        resetTableState();
+        lastSyncedAt = formatSyncTime12Hr(new Date());
+        error = "";
+        return;
+      }
+
+      const lines = csvText
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+
+      const dataLines =
+        lines.length > 0 && lines[0].toLowerCase().includes("timestamp")
+          ? lines.slice(1)
+          : lines;
+
+      const parsedRows = dataLines
+        .map((line, index) => {
+          const cols = parseCsvLine(line);
+          const rawTs = cols[0] || "";
+          const dt = parseTimestampToDate(rawTs);
+          if (!dt) return null;
+
+          const { dateFull, dateShort, timeFormatted } = splitDateAndTime12Hr(rawTs);
+          const dateKey = toIsoDateKey(dt);
+          if (!dateKey) return null;
+
+          if (expectedYearMonth && !dateKey.startsWith(expectedYearMonth)) {
+            return null;
+          }
+
+          const totCallsM = cols[1] || "";
+          const totPutsM = cols[2] || "";
+          if (!hasValidCallsAndPuts(totCallsM, totPutsM)) {
+            return null;
+          }
+
+          const pcrVal = cols[3] || "";
+
+          return {
+            rowKey: `${dateKey}__${rawTs}__${index}`,
+            dateKey,
+            timestampMs: dt.getTime(),
+            minutesFromMidnight: getMinutesFromMidnight(dt),
+            dateFull,
+            dateShort,
+            timeFormatted,
+            totCallsM,
+            totPutsM,
+            pcr: pcrVal,
+            trend: getTrendInfo(pcrVal),
+            maxPain: cols[4] || ""
+          };
+        })
+        .filter((item) => {
+          if (!item) return false;
+          if (!dateIso) return true;
+          return item.dateKey === dateIso;
+        });
+
+      allFilteredRows = parsedRows;
+      highlightedKeys = buildHighlightedRowKeys(parsedRows);
       applyPageSlice(allFilteredRows, page);
-      evaluateTrendTransition(coin, monthRows);
+      evaluateTrendTransition(coin, parsedRows);
       lastSyncedAt = formatSyncTime12Hr(new Date());
       error = "";
-
-      refreshSessionTrends(dateIso, coin, monthSuffix, monthRows);
     } catch (err) {
       if (!silent) {
         error = err?.message || "Could not load sheet data.";
@@ -963,73 +789,6 @@
           on:change={handleDateChange}
           class="w-full cursor-pointer rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-sm text-zinc-100 shadow-sm transition [color-scheme:dark] focus:border-indigo-400 focus:ring-1 focus:ring-indigo-400 focus:outline-none sm:w-auto"
         />
-      </div>
-    </div>
-
-    <!-- Session Trend Strip -->
-    <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
-      <div class="flex items-center justify-between rounded-lg border border-zinc-700/90 bg-zinc-900/50 px-4 py-3 shadow-sm">
-        <div class="min-w-0">
-          <div class="flex items-center gap-2">
-            <span class="text-xs font-bold tracking-wider text-emerald-300 uppercase">BTC</span>
-            <span class="text-xs text-zinc-400">
-              {btcSessionTrend?.windowLabel || "5:30 PM → 5:29 PM IST"}
-            </span>
-          </div>
-          {#if btcSessionTrend}
-            <p class="mt-1 text-xs text-zinc-300 tabular-nums">
-              {#if btcSessionTrend.from}
-                <span class="text-zinc-400">{btcSessionTrend.from} → {btcSessionTrend.trend.label}</span> at
-              {:else}
-                At
-              {/if}
-              <span class="font-mono text-zinc-100">{btcSessionTrend.time}</span>
-              ({btcSessionTrend.date}) · PCR:
-              <span class="font-mono text-indigo-300">{btcSessionTrend.pcr}</span>
-            </p>
-          {:else}
-            <p class="mt-1 text-xs text-zinc-500">No rows in session window yet</p>
-          {/if}
-        </div>
-        {#if btcSessionTrend}
-          <span class={btcSessionTrend.trend.badgeClass}>{btcSessionTrend.trend.label}</span>
-        {:else}
-          <span class="rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-400">
-            -
-          </span>
-        {/if}
-      </div>
-
-      <div class="flex items-center justify-between rounded-lg border border-zinc-700/90 bg-zinc-900/50 px-4 py-3 shadow-sm">
-        <div class="min-w-0">
-          <div class="flex items-center gap-2">
-            <span class="text-xs font-bold tracking-wider text-amber-300 uppercase">XAUT</span>
-            <span class="text-xs text-zinc-400">
-              {xautSessionTrend?.windowLabel || "9:30 PM → 9:29 PM IST"}
-            </span>
-          </div>
-          {#if xautSessionTrend}
-            <p class="mt-1 text-xs text-zinc-300 tabular-nums">
-              {#if xautSessionTrend.from}
-                <span class="text-zinc-400">{xautSessionTrend.from} → {xautSessionTrend.trend.label}</span> at
-              {:else}
-                At
-              {/if}
-              <span class="font-mono text-zinc-100">{xautSessionTrend.time}</span>
-              ({xautSessionTrend.date}) · PCR:
-              <span class="font-mono text-indigo-300">{xautSessionTrend.pcr}</span>
-            </p>
-          {:else}
-            <p class="mt-1 text-xs text-zinc-500">No rows in session window yet</p>
-          {/if}
-        </div>
-        {#if xautSessionTrend}
-          <span class={xautSessionTrend.trend.badgeClass}>{xautSessionTrend.trend.label}</span>
-        {:else}
-          <span class="rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-400">
-            -
-          </span>
-        {/if}
       </div>
     </div>
 
