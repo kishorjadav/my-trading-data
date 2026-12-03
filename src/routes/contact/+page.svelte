@@ -172,9 +172,9 @@
 
   function getInstrumentBadgeClass(inst) {
     if (inst === "BTC") {
-      return "inline-flex items-center rounded-md border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-xs font-semibold text-emerald-300";
+      return "inline-flex items-center rounded-md  px-2 py-0.5 text-xs font-semibold text-emerald-300";
     }
-    return "inline-flex items-center rounded-md border border-blue-400/35 bg-blue-500/15 px-2 py-0.5 text-xs font-semibold text-blue-300";
+    return "inline-flex items-center rounded-md   px-2 py-0.5 text-xs font-semibold text-blue-300";
   }
 
   function showStatus(msg) {
