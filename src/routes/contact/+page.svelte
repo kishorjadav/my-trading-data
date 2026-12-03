@@ -1,329 +1,916 @@
-<script lang="ts">
-  import { onMount } from 'svelte';
-  import { page } from '$app/stores';
+<script>
+  import { onMount } from "svelte";
 
-  let name = '';
-  let email = '';
-  let phone = '';
-  let message = '';
+  const SHEET_ID = "1-skhz6NItP1A4oVfJxnym6g_oDWdjDuf2LoMz_Ox2Tk";
+  const TAB_NAME = "Trend_detection";
+  const APPS_SCRIPT_URL =
+    "https://script.google.com/macros/s/AKfycbz8ZAglkwj2XLIJn3H_kx_HeKuEHDU9TRh5_SsiQeWQGepFpxaVrB57-9ZTxIE-RX3C/exec";
 
-  let sending = false;
-  let success = null; // null | true | false
-  let errorMessage = '';
+  const PAGE_SIZE = 10;
+  const INSTRUMENT_OPTIONS = ["XAUT", "BTC"];
+  const TREND_OPTIONS = ["Buy", "Sell", "Neutral"];
 
-  async function handleSubmit(e: Event) {
-    e.preventDefault();
-    sending = true;
-    success = null;
-    errorMessage = '';
+  // Table & filter state (defaults to today's date in IST)
+  let allRecords = [];
+  let filteredRecords = [];
+  let rows = [];
+  let currentPage = 1;
+  let filterInstrument = "ALL";
+  let filterRange = "TODAY"; // "TODAY" | "1W" | "2W" | "1M" | "2M" | "ALL" | "CUSTOM"
+  let filterDate = getTodayIST();
+  let loading = true;
+  let saving = false;
+  let error = "";
+  let statusBanner = "";
+  let lastSyncedAt = "";
+
+  // Form state (defaults to XAUT)
+  let editingId = null;
+  let editingRowIndex = null;
+  let formDate = getTodayIST();
+  let formInstrument = "XAUT";
+  let formTrend930 = "Buy";
+  let formCurrentTrend = "Buy";
+  let formResult = "Buy";
+  let formReasons = "";
+
+  function hasValidScriptUrl() {
+    return (
+      typeof APPS_SCRIPT_URL === "string" &&
+      APPS_SCRIPT_URL.startsWith("https://script.google.com/macros/s/") &&
+      !APPS_SCRIPT_URL.includes("PASTE_YOUR_")
+    );
+  }
+
+  function getTodayIST() {
+    const now = new Date();
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Kolkata",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit"
+    }).formatToParts(now);
+
+    const year = parts.find((p) => p.type === "year")?.value;
+    const month = parts.find((p) => p.type === "month")?.value;
+    const day = parts.find((p) => p.type === "day")?.value;
+    return `${year}-${month}-${day}`;
+  }
+
+  function shiftISTDate(baseIsoDate, { days = 0, months = 0 } = {}) {
+    const [y, m, d] = baseIsoDate.split("-").map(Number);
+    const utcDate = new Date(Date.UTC(y, m - 1 + months, d + days));
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Kolkata",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit"
+    }).formatToParts(utcDate);
+
+    const year = parts.find((p) => p.type === "year")?.value;
+    const month = parts.find((p) => p.type === "month")?.value;
+    const day = parts.find((p) => p.type === "day")?.value;
+    return `${year}-${month}-${day}`;
+  }
+
+  function getRangeStartIST(range) {
+    const today = getTodayIST();
+    if (range === "1W") return shiftISTDate(today, { days: -6 });
+    if (range === "2W") return shiftISTDate(today, { days: -13 });
+    if (range === "1M") return shiftISTDate(today, { months: -1 });
+    if (range === "2M") return shiftISTDate(today, { months: -2 });
+    return today;
+  }
+
+  function setDateRange(range) {
+    filterRange = range;
+    if (range === "TODAY") {
+      filterDate = getTodayIST();
+    } else {
+      filterDate = "";
+    }
+    applyFiltersAndPagination(1);
+  }
+
+  function formatRangeSummary() {
+    if (filterDate) return `Date: ${formatDisplayDate(filterDate)}`;
+    if (filterRange === "1W") {
+      return `Last 1 Week (${formatDisplayDate(getRangeStartIST("1W"))} – ${formatDisplayDate(getTodayIST())})`;
+    }
+    if (filterRange === "2W") {
+      return `Last 2 Weeks (${formatDisplayDate(getRangeStartIST("2W"))} – ${formatDisplayDate(getTodayIST())})`;
+    }
+    if (filterRange === "1M") {
+      return `Last 1 Month (${formatDisplayDate(getRangeStartIST("1M"))} – ${formatDisplayDate(getTodayIST())})`;
+    }
+    if (filterRange === "2M") {
+      return `Last 2 Months (${formatDisplayDate(getRangeStartIST("2M"))} – ${formatDisplayDate(getTodayIST())})`;
+    }
+    return "All Dates";
+  }
+
+  function formatSyncTime12Hr(dateObj = new Date()) {
+    return new Intl.DateTimeFormat("en-US", {
+      timeZone: "Asia/Kolkata",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: true
+    }).format(dateObj);
+  }
+
+  function formatDisplayDate(isoDate) {
+    if (!isoDate || !/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return isoDate || "-";
+    const [yyyy, mm, dd] = isoDate.split("-");
+    return `${dd}-${mm}-${yyyy}`;
+  }
+
+  function normalizeSheetDate(rawDate) {
+    if (!rawDate) return "";
+    const cleaned = String(rawDate).replace(/^"|"$/g, "").trim();
+
+    if (/^\d{4}-\d{2}-\d{2}$/.test(cleaned)) {
+      return cleaned;
+    }
+
+    const dmy = cleaned.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+    if (dmy) {
+      return `${dmy[3]}-${dmy[2].padStart(2, "0")}-${dmy[1].padStart(2, "0")}`;
+    }
+
+    const parsedDate = new Date(cleaned);
+    if (!Number.isNaN(parsedDate.getTime())) {
+      const parts = new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Asia/Kolkata",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit"
+      }).formatToParts(parsedDate);
+
+      const year = parts.find((p) => p.type === "year")?.value;
+      const month = parts.find((p) => p.type === "month")?.value;
+      const day = parts.find((p) => p.type === "day")?.value;
+      if (year && month && day) {
+        return `${year}-${month}-${day}`;
+      }
+    }
+
+    return cleaned;
+  }
+
+  function getTrendBadgeClass(val) {
+    if (val === "Buy") {
+      return "inline-flex items-center rounded-md border border-purple-400/35 bg-purple-500/15 px-2.5 py-1 text-xs font-medium text-purple-300";
+    }
+    if (val === "Sell") {
+      return "inline-flex items-center rounded-md border border-pink-400/35 bg-pink-500/15 px-2.5 py-1 text-xs font-medium text-pink-300";
+    }
+    if (val === "Neutral") {
+      return "inline-flex items-center rounded-md border border-amber-400/35 bg-amber-500/15 px-2.5 py-1 text-xs font-medium text-amber-300";
+    }
+    return "inline-flex items-center rounded-md border border-zinc-600/50 bg-zinc-900/80 px-2.5 py-1 text-xs font-medium text-zinc-300";
+  }
+
+  function getInstrumentBadgeClass(inst) {
+    if (inst === "BTC") {
+      return "inline-flex items-center rounded-md border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-xs font-semibold text-emerald-300";
+    }
+    return "inline-flex items-center rounded-md border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 text-xs font-semibold text-amber-300";
+  }
+
+  function showStatus(msg) {
+    statusBanner = msg;
+    setTimeout(() => {
+      if (statusBanner === msg) statusBanner = "";
+    }, 3500);
+  }
+
+  function resetForm() {
+    editingId = null;
+    editingRowIndex = null;
+    formDate = getTodayIST();
+    formInstrument = "XAUT";
+    formTrend930 = "Buy";
+    formCurrentTrend = "Buy";
+    formResult = "Buy";
+    formReasons = "";
+  }
+
+  function applyFiltersAndPagination(page = currentPage) {
+    const today = getTodayIST();
+    const startCutoff = getRangeStartIST(filterRange);
+
+    filteredRecords = allRecords.filter((item) => {
+      const matchInst =
+        filterInstrument === "ALL" ||
+        item.instrument.toUpperCase() === filterInstrument.toUpperCase();
+
+      let matchDate = true;
+      if (filterDate) {
+        matchDate = item.date === filterDate;
+      } else if (
+        filterRange === "1W" ||
+        filterRange === "2W" ||
+        filterRange === "1M" ||
+        filterRange === "2M"
+      ) {
+        matchDate =
+          Boolean(item.date) && item.date >= startCutoff && item.date <= today;
+      }
+
+      return matchInst && matchDate;
+    });
+
+    const total = Math.max(1, Math.ceil(filteredRecords.length / PAGE_SIZE));
+    const safePage = Math.min(Math.max(1, page), total);
+    currentPage = safePage;
+
+    const start = (safePage - 1) * PAGE_SIZE;
+    rows = filteredRecords.slice(start, start + PAGE_SIZE);
+  }
+
+  // READ from Google Sheet ("Trend_detection") via Apps Script doGet
+  async function loadSheetRecords(page = 1) {
+    loading = true;
+    error = "";
 
     try {
-      const res = await fetch('/api/contact', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, email, phone, message })
-      });
-
-      const result = await res.json();
-
-      if (res.ok && result.ok) {
-        success = true;
-        // reset UI
-        name = email = phone = message = '';
-      } else {
-        success = false;
-        errorMessage = result?.error || JSON.stringify(result?.upstream || result);
+      if (!hasValidScriptUrl()) {
+        throw new Error(
+          "Please set a valid deployed Google Apps Script Web App URL in APPS_SCRIPT_URL."
+        );
       }
+
+      const scriptRes = await fetch(`${APPS_SCRIPT_URL}?_t=${Date.now()}`, {
+        cache: "no-store"
+      });
+      if (!scriptRes.ok) {
+        throw new Error(`Apps Script read failed (HTTP ${scriptRes.status})`);
+      }
+
+      const data = await scriptRes.json();
+      if (!data.ok) {
+        throw new Error(data.error || "Apps Script returned ok: false");
+      }
+
+      const parsed = (data.rows || []).map((r) => ({
+        id: String(r.id || "").trim(),
+        rowIndex: Number(r.rowIndex) || 1,
+        date: normalizeSheetDate(r.date || ""),
+        instrument: String(r.instrument || "XAUT").trim().toUpperCase(),
+        trendAt930Pm: String(r.trendAt930Pm || "-").trim(),
+        currentTrend: String(r.currentTrend || "-").trim(),
+        result: String(r.result || "-").trim(),
+        reasons: String(r.reasons || "").trim()
+      }));
+
+      // Show newest rows first
+      allRecords = parsed.reverse();
+      applyFiltersAndPagination(page);
+      lastSyncedAt = formatSyncTime12Hr(new Date());
     } catch (err) {
-      success = false;
-      errorMessage = err.message;
+      error = err?.message || "Could not load Trend_detection sheet.";
     } finally {
-      sending = false;
+      loading = false;
     }
   }
+
+  async function postToAppsScript(payload) {
+    if (!hasValidScriptUrl()) {
+      throw new Error(
+        "Please set a valid deployed Google Apps Script Web App URL in APPS_SCRIPT_URL."
+      );
+    }
+
+    // text/plain avoids CORS preflight OPTIONS requests on Google Apps Script
+    const res = await fetch(APPS_SCRIPT_URL, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify(payload)
+    });
+
+    if (!res.ok) {
+      throw new Error(`Sheet write failed (HTTP ${res.status})`);
+    }
+
+    const data = await res.json();
+    if (!data.ok) {
+      throw new Error(data.error || "Google Sheet rejected the update.");
+    }
+    return data;
+  }
+
+  // CREATE / UPDATE
+  async function handleFormSubmit() {
+    if (!formDate) {
+      error = "Please select a Date.";
+      return;
+    }
+
+    saving = true;
+    error = "";
+
+    try {
+      if (editingId) {
+        await postToAppsScript({
+          action: "update",
+          id: editingId,
+          rowIndex: editingRowIndex,
+          date: formDate,
+          instrument: formInstrument,
+          trendAt930Pm: formTrend930,
+          currentTrend: formCurrentTrend,
+          result: formResult,
+          reasons: formReasons.trim()
+        });
+        showStatus(
+          `Updated ${formInstrument} record (${formatDisplayDate(formDate)})`
+        );
+      } else {
+        const newId = `ID_${Date.now()}`;
+        await postToAppsScript({
+          action: "add",
+          id: newId,
+          date: formDate,
+          instrument: formInstrument,
+          trendAt930Pm: formTrend930,
+          currentTrend: formCurrentTrend,
+          result: formResult,
+          reasons: formReasons.trim()
+        });
+        showStatus(
+          `Added ${formInstrument} record (${formatDisplayDate(formDate)})`
+        );
+      }
+
+      filterDate = formDate;
+      filterRange = formDate === getTodayIST() ? "TODAY" : "CUSTOM";
+      resetForm();
+      await loadSheetRecords(1);
+    } catch (err) {
+      error = err?.message || "Failed to save record to Google Sheet.";
+    } finally {
+      saving = false;
+    }
+  }
+
+  // Populate form for editing
+  function handleEditClick(record) {
+    editingId = record.id;
+    editingRowIndex = record.rowIndex;
+    formDate = record.date || getTodayIST();
+    formInstrument = INSTRUMENT_OPTIONS.includes(record.instrument)
+      ? record.instrument
+      : "XAUT";
+    formTrend930 = TREND_OPTIONS.includes(record.trendAt930Pm)
+      ? record.trendAt930Pm
+      : "Buy";
+    formCurrentTrend = TREND_OPTIONS.includes(record.currentTrend)
+      ? record.currentTrend
+      : "Buy";
+    formResult = TREND_OPTIONS.includes(record.result) ? record.result : "Buy";
+    formReasons = record.reasons || "";
+    error = "";
+  }
+
+  // DELETE
+  async function handleDeleteClick(record) {
+    const confirmed =
+      typeof window === "undefined"
+        ? true
+        : window.confirm(
+            `Delete ${record.instrument} entry for ${formatDisplayDate(record.date)}?`
+          );
+    if (!confirmed) return;
+
+    saving = true;
+    error = "";
+
+    try {
+      await postToAppsScript({
+        action: "delete",
+        id: record.id,
+        rowIndex: record.rowIndex
+      });
+
+      if (editingId === record.id) {
+        resetForm();
+      }
+      showStatus(
+        `Deleted ${record.instrument} record (${formatDisplayDate(record.date)})`
+      );
+      await loadSheetRecords(currentPage);
+    } catch (err) {
+      error = err?.message || "Failed to delete record from Google Sheet.";
+    } finally {
+      saving = false;
+    }
+  }
+
+  function goToPage(pageNum) {
+    if (loading || pageNum < 1 || pageNum > totalPages) return;
+    applyFiltersAndPagination(pageNum);
+  }
+
+  onMount(() => {
+    loadSheetRecords(1);
+  });
+
+  $: totalPages = Math.max(1, Math.ceil(filteredRecords.length / PAGE_SIZE));
+  $: pageNumbers = Array.from({ length: totalPages }, (_, idx) => idx + 1);
 </script>
 
+<main class="min-h-screen bg-[#27272a] py-4 text-zinc-100 sm:py-6">
+  <div class="mx-auto max-w-7xl px-3 sm:px-6 lg:px-8">
+    <!-- Status Toast Banner -->
+    {#if statusBanner}
+      <div
+        role="status"
+        class="mb-4 flex items-center justify-between rounded-lg border border-emerald-400/40 bg-emerald-950/50 px-4 py-2.5 text-xs font-medium text-emerald-200 shadow-sm sm:text-sm"
+      >
+        <span>{statusBanner}</span>
+        <button
+          type="button"
+          on:click={() => (statusBanner = "")}
+          class="ml-3 rounded border border-white/15 bg-black/25 px-2 py-0.5 text-xs text-zinc-200 hover:bg-black/45"
+        >
+          Dismiss
+        </button>
+      </div>
+    {/if}
 
-<main class="w-full flex-auto mb-20 ">
-  <div class="mx-auto max-w-7xl px-6 lg:px-8 md:my-20 sm:mt-32 lg:my-20">
-    <div class="mx-auto max-w-2xl lg:max-w-none">
-      <div style="opacity: 1; transform: none;">
-        <h1>
-          <span
-            class="block font-display text-base font-semibold text-neutral-950"
-            >Contact us</span
-          ><span class="sr-only"> - </span><span
-            class="mt-6 block max-w-5xl font-display text-5xl font-medium tracking-tight text-balance text-neutral-950 sm:text-6xl"
-            >Let’s work together</span
-          >
+    <!-- Top Header -->
+    <div class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+      <div class="min-w-0 flex-1">
+        <h1 class="truncate text-base font-semibold text-white sm:text-lg">
+          Trend Detection Log ({TAB_NAME})
         </h1>
-        <div class="mt-6 max-w-3xl text-xl text-neutral-600">
-          <p>We can’t wait to hear from you.</p>
-        </div>
+        <p class="mt-1 text-xs text-zinc-300 sm:text-sm">
+          {filterInstrument === "ALL" ? "All Instruments" : filterInstrument} ·
+          {formatRangeSummary()} ·
+          Page {currentPage} of {totalPages} ({filteredRecords.length} rows)
+          {#if lastSyncedAt}
+            <span class="block sm:inline">
+              <span class="hidden sm:inline">·</span> Synced {lastSyncedAt}
+            </span>
+          {/if}
+        </p>
+      </div>
+
+      <div class="flex items-center gap-2 sm:flex-none">
+        <button
+          type="button"
+          on:click={() => {
+            filterInstrument = "ALL";
+            applyFiltersAndPagination(1);
+          }}
+          class="cursor-pointer rounded-md border px-3 py-2 text-xs font-semibold shadow-sm transition sm:text-sm {filterInstrument === 'ALL'
+            ? 'border-emerald-300 bg-emerald-950/40 text-emerald-300'
+            : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600 hover:bg-[#2f2f34] hover:text-white'}"
+        >
+          All
+        </button>
+
+        <button
+          type="button"
+          on:click={() => {
+            filterInstrument = "XAUT";
+            applyFiltersAndPagination(1);
+          }}
+          class="cursor-pointer rounded-md border px-3 py-2 text-xs font-semibold shadow-sm transition sm:text-sm {filterInstrument === 'XAUT'
+            ? 'border-emerald-300 bg-emerald-950/40 text-emerald-300'
+            : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600 hover:bg-[#2f2f34] hover:text-white'}"
+        >
+          XAUT
+        </button>
+
+        <button
+          type="button"
+          on:click={() => {
+            filterInstrument = "BTC";
+            applyFiltersAndPagination(1);
+          }}
+          class="cursor-pointer rounded-md border px-3 py-2 text-xs font-semibold shadow-sm transition sm:text-sm {filterInstrument === 'BTC'
+            ? 'border-emerald-300 bg-emerald-950/40 text-emerald-300'
+            : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600 hover:bg-[#2f2f34] hover:text-white'}"
+        >
+          BTC
+        </button>
+
+        <button
+          type="button"
+          on:click={() => loadSheetRecords(currentPage)}
+          disabled={loading || saving}
+          title="Refresh Sheet"
+          aria-label="Refresh Sheet"
+          class="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md border border-zinc-700 bg-zinc-900 p-2 text-zinc-200 shadow-sm transition hover:border-emerald-300 hover:bg-emerald-500/20 hover:text-emerald-300 disabled:cursor-not-allowed disabled:opacity-60"
+        >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            class="h-5 w-5 {loading ? 'animate-spin text-indigo-300' : ''}"
+            aria-hidden="true"
+          >
+            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+            <path d="M3 3v5h5" />
+            <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+            <path d="M16 16h5v5" />
+          </svg>
+        </button>
       </div>
     </div>
-  </div>
-  <div class="mx-auto max-w-7xl px-6 lg:px-8 mt-24 sm:mt-32 lg:mt-40">
-    <div class="mx-auto max-w-2xl lg:max-w-none">
-      <div class="grid grid-cols-1 gap-x-8 gap-y-24 lg:grid-cols-2">
-        <div class="lg:order-last" style="opacity: 1; transform: none;">
-       <form on:submit|preventDefault={handleSubmit}>
-            <h2 class="font-display text-base font-semibold text-neutral-950">
-              Work Enquiry
-            </h2>
-            <div class="isolate mt-6 -space-y-px rounded-2xl bg-white/50">
-              <div class="group relative z-0 transition-all focus-within:z-10">
-                <input
-                  id="_S_1_"
-                  autocomplete="name"
-                  placeholder=" "
-                  class="peer block w-full border border-neutral-300 bg-transparent px-6 pt-12 pb-4 text-base/6 text-neutral-950 ring-4 ring-transparent transition group-first:rounded-t-2xl group-last:rounded-b-2xl focus:border-neutral-950 focus:ring-neutral-950/5 focus:outline-hidden"
-                  type="text"
-                  name="name"
-                  bind:value={name}
-                  required
-                /><label
-                  for="_S_1_"
-                  class="pointer-events-none absolute top-1/2 left-6 -mt-3 origin-left text-base/6 text-neutral-500 transition-all duration-200 peer-not-placeholder-shown:-translate-y-4 peer-not-placeholder-shown:scale-75 peer-not-placeholder-shown:font-semibold peer-not-placeholder-shown:text-neutral-950 peer-focus:-translate-y-4 peer-focus:scale-75 peer-focus:font-semibold peer-focus:text-neutral-950"
-                  >Name</label
-                >
-              </div>
-              <div class="group relative z-0 transition-all focus-within:z-10">
-                <input
-                  id="_S_2_"
-                  autocomplete="email"
-                  placeholder=" "
-                  class="peer block w-full border border-neutral-300 bg-transparent px-6 pt-12 pb-4 text-base/6 text-neutral-950 ring-4 ring-transparent transition group-first:rounded-t-2xl group-last:rounded-b-2xl focus:border-neutral-950 focus:ring-neutral-950/5 focus:outline-hidden"
-                  type="email"
-                  name="email"
-                  bind:value={email}
-                  required
-                /><label
-                  for="_S_2_"
-                  class="pointer-events-none absolute top-1/2 left-6 -mt-3 origin-left text-base/6 text-neutral-500 transition-all duration-200 peer-not-placeholder-shown:-translate-y-4 peer-not-placeholder-shown:scale-75 peer-not-placeholder-shown:font-semibold peer-not-placeholder-shown:text-neutral-950 peer-focus:-translate-y-4 peer-focus:scale-75 peer-focus:font-semibold peer-focus:text-neutral-950"
-                  >Email</label
-                >
-              </div>
-             
-              <div class="group relative z-0 transition-all focus-within:z-10">
-                <input
-                  id="_S_4_"
-                  autocomplete="tel"
-                  placeholder=" "
-                  class="peer block w-full border border-neutral-300 bg-transparent px-6 pt-12 pb-4 text-base/6 text-neutral-950 ring-4 ring-transparent transition group-first:rounded-t-2xl group-last:rounded-b-2xl focus:border-neutral-950 focus:ring-neutral-950/5 focus:outline-hidden"
-                  type="tel"
-                  name="phone"
-                  bind:value={phone}
-                  required
-                /><label
-                  for="_S_4_"
-                  class="pointer-events-none absolute top-1/2 left-6 -mt-3 origin-left text-base/6 text-neutral-500 transition-all duration-200 peer-not-placeholder-shown:-translate-y-4 peer-not-placeholder-shown:scale-75 peer-not-placeholder-shown:font-semibold peer-not-placeholder-shown:text-neutral-950 peer-focus:-translate-y-4 peer-focus:scale-75 peer-focus:font-semibold peer-focus:text-neutral-950"
-                  >Phone</label
-                >
-              </div>
-              <!-- <div class="group relative z-0 transition-all focus-within:z-10">
-                
-                <textarea
-                  id="_S_5_"
-                  placeholder=" "
-                  rows="5"
-                  name="message"
-                  class="peer block w-full border border-neutral-300 bg-transparent px-6 pt-12 pb-4 text-base/6 text-neutral-950 ring-4 ring-transparent transition group-first:rounded-t-2xl group-last:rounded-b-2xl focus:border-neutral-950 focus:ring-neutral-950/5 focus:outline-hidden"
-                ></textarea>
-                <label
-                  for="_S_5_"
-                  class="pointer-events-none absolute top-1/2 left-6 -mt-3 origin-left text-base/6 text-neutral-500 transition-all duration-200 peer-not-placeholder-shown:-translate-y-4 peer-not-placeholder-shown:scale-75 peer-not-placeholder-shown:font-semibold peer-not-placeholder-shown:text-neutral-950 peer-focus:-translate-y-4 peer-focus:scale-75 peer-focus:font-semibold peer-focus:text-neutral-950"
-                  >Message</label
-                >
-              </div> -->
-              <div
-                class="border border-neutral-300 px-6 py-8 first:rounded-t-2xl last:rounded-b-2xl"
-              >
-                <fieldset>
-                  <legend class="text-base/6 text-neutral-500 mb-3">Message</legend>
-                 
-                </fieldset>
-                  <textarea
-                  id="_S_5_"
-                  placeholder=" "
-                  rows="5"
-                  bind:value={message}
-                  name="message"
-                  class="peer block w-full border border-neutral-300 bg-transparent px-6 pt-12 pb-4 text-base/6 text-neutral-950 ring-4 ring-transparent transition group-first:rounded-t-2xl group-last:rounded-b-2xl focus:border-neutral-950 focus:ring-neutral-950/5 focus:outline-hidden"
-                ></textarea>
-                 <div class="mt-6 flex items-center gap-4">
-                  <button
-                    class="inline-flex items-center  rounded-md bg-neutral-950 px-6 py-2  text-sm font-semibold text-white hover:bg-neutral-800 disabled:opacity-60"
-                    type="submit"
-                    disabled={sending}
-                  >
-                    {#if sending}
-                      <svg class="animate-spin h-4 w-4 mr-2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" stroke="white" stroke-width="3" fill="none" stroke-opacity="0.25"/></svg>
-                      Sending...
-                    {:else}
-                      Send Us
-                    {/if}
-                  </button>
 
-                  <!-- {#if success === true}
-                    <div class="text-sm text-green-600">Thanks — we got your message!</div>
-                  {:else if success === false}
-                    <div class="text-sm text-red-600">Error: {errorMessage}</div>
-                  {/if} -->
+    <!-- Add / Update Form Card -->
+    <form
+      on:submit|preventDefault={handleFormSubmit}
+      class="mt-4 rounded-lg border border-zinc-700/90 bg-zinc-900/50 p-4 shadow-sm sm:mt-6 sm:p-5"
+    >
+      <div class="mb-3 flex items-center justify-between">
+        <h2 class="text-sm font-semibold text-white sm:text-base">
+          {editingId ? "Update Trend Entry" : "Add New Trend Entry"}
+        </h2>
+        {#if editingId}
+          <span class="rounded border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-300">
+            Editing Record
+          </span>
+        {/if}
+      </div>
 
-                  {#if success === false}
-                  <div class="text-sm text-red-600">Error: {errorMessage}</div>
-                  {/if}
-                </div>
-              </div>
-              
-            </div>
-           
-          </form>
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        <!-- Date -->
+        <div>
+          <label for="entry-date" class="block text-xs font-medium text-zinc-300">
+            Date
+          </label>
+          <input
+            id="entry-date"
+            type="date"
+            required
+            bind:value={formDate}
+            class="mt-1 w-full cursor-pointer rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 shadow-sm transition [color-scheme:dark] focus:border-indigo-400 focus:ring-1 focus:ring-indigo-400 focus:outline-none"
+          />
         </div>
-        <div style="opacity: 1; transform: none;">
-          <h2 class="font-display text-base font-semibold text-neutral-950">
-            Reach Out
-          </h2>
-          <p class="mt-6 text-base text-neutral-600">
-            Connect with us easily—by email, call, or filling out the form.
-Our team is ready to assist you with any queries.
-We’ll get back to you within just a few hours.
-Your satisfaction is our priority, and we’re here to help.
-Reach out today and let’s bring your ideas to life together.
-          <!-- <ul role="list" class="mt-10 grid grid-cols-1 gap-8 sm:grid-cols-2">
-            <li>
-              <address class="text-sm not-italic text-neutral-600">
-                <strong class="text-neutral-950">Copenhagen</strong><br />1
-                Carlsberg Gate<br />1260, København, Denmark
-              </address>
-            </li>
-            <li>
-              <address class="text-sm not-italic text-neutral-600">
-                <strong class="text-neutral-950">Billund</strong><br />24 Lego
-                Allé<br />7190, Billund, Denmark
-              </address>
-            </li>
-          </ul> -->
-          <div
-            class="mt-16 pt-16 relative before:absolute after:absolute before:bg-neutral-950 after:bg-neutral-950/10 before:top-0 before:left-0 before:h-px before:w-6 after:top-0 after:right-0 after:left-8 after:h-px"
-          >
-            <h2 class="font-display text-base font-semibold text-neutral-950">
-              Email us
-            </h2>
-            <dl class="mt-6 grid grid-cols-1 gap-8 text-sm sm:grid-cols-2">
-              <div>
-                <dt class="font-semibold text-neutral-950">Support Team</dt>
-                <dd>
-                  <a
-                    class="text-neutral-600 hover:text-neutral-950"
-                    href="mailto:treasureofmemorie@gmail.com"
-                    >treasureofmemorie@gmail.com</a
-                  >
-                </dd>
-              </div>
-              <div>
-                <dt class="font-semibold text-neutral-950">Mobile</dt>
-                <dd>
-                  <!-- <a
-                    class="text-neutral-600 hover:text-neutral-950"
-                    href="mailto:press@studioagency.com"
-                    >9008527266, 9632749557</a
-                  > -->
-                    <a
-                    class="text-neutral-600 hover:text-neutral-950"
-                    href="tel:9008527266"
-                  >
-                    9008527266
-                  </a>
-                  ,
-                  <a
-                    class="text-neutral-600 hover:text-neutral-950"
-                    href="tel:9632749557"
-                  >
-                    9632749557
-                  </a>
 
-                </dd>
-              </div>
-            </dl>
-          </div>
-          <div
-            class="mt-16 pt-16 relative before:absolute after:absolute before:bg-neutral-950 after:bg-neutral-950/10 before:top-0 before:left-0 before:h-px before:w-6 after:top-0 after:right-0 after:left-8 after:h-px mb-10 "
+        <!-- Instrument (XAUT / BTC) -->
+        <div>
+          <label for="entry-instrument" class="block text-xs font-medium text-zinc-300">
+            Instrument
+          </label>
+          <select
+            id="entry-instrument"
+            bind:value={formInstrument}
+            class="mt-1 w-full cursor-pointer rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 shadow-sm transition [color-scheme:dark] focus:border-indigo-400 focus:ring-1 focus:ring-indigo-400 focus:outline-none"
           >
-            <h2 class="font-display text-base font-semibold text-neutral-950">
-              Follow us
-            </h2>
-            <ul role="list" class="flex gap-x-10 text-neutral-950 mt-6">
-              <!-- <li>
-                <a
-                  aria-label="Facebook"
-                  class="transition hover:text-neutral-700"
-                  href="https://facebook.com"
-                  ><svg
-                    viewBox="0 0 24 24"
-                    aria-hidden="true"
-                    class="h-6 w-6 fill-current"
-                    ><path
-                      fill-rule="evenodd"
-                      clip-rule="evenodd"
-                      d="M22 12c0-5.523-4.477-10-10-10S2 6.477 2 12c0 4.991 3.657 9.128 8.438 9.878v-6.987h-2.54V12h2.54V9.797c0-2.506 1.492-3.89 3.777-3.89 1.094 0 2.238.195 2.238.195v2.46h-1.26c-1.243 0-1.63.771-1.63 1.562V12h2.773l-.443 2.89h-2.33v6.988C18.343 21.128 22 16.991 22 12Z"
-                    ></path></svg
-                  ></a
-                >
-              </li> -->
-              <li>
-                <a
-                  aria-label="Instagram"
-                  class="transition hover:text-neutral-700"
-                  href="https://www.instagram.com/treasureofmemories_official/"
-                  ><svg
-                    viewBox="0 0 24 24"
-                    aria-hidden="true"
-                    class="h-6 w-6 fill-current"
-                    ><path
-                      fill-rule="evenodd"
-                      clip-rule="evenodd"
-                      d="M12.315 2c2.43 0 2.784.013 3.808.06 1.064.049 1.791.218 2.427.465.668.25 1.272.644 1.772 1.153.509.5.902 1.104 1.153 1.772.247.636.416 1.363.465 2.427.048 1.067.06 1.407.06 4.123v.08c0 2.643-.012 2.987-.06 4.043-.049 1.064-.218 1.791-.465 2.427a4.903 4.903 0 0 1-1.153 1.772c-.5.509-1.104.902-1.772 1.153-.636.247-1.363.416-2.427.465-1.067.048-1.407.06-4.123.06h-.08c-2.643 0-2.987-.012-4.043-.06-1.064-.049-1.791-.218-2.427-.465a4.903 4.903 0 0 1-1.772-1.153 4.902 4.902 0 0 1-1.153-1.772c-.247-.636-.416-1.363-.465-2.427-.047-1.024-.06-1.379-.06-3.808v-.63c0-2.43.013-2.784.06-3.808.049-1.064.218-1.791.465-2.427a4.902 4.902 0 0 1 1.153-1.772A4.902 4.902 0 0 1 5.45 2.525c.636-.247 1.363-.416 2.427-.465C8.901 2.013 9.256 2 11.685 2h.63Zm-.081 1.802h-.468c-2.456 0-2.784.011-3.807.058-.975.045-1.504.207-1.857.344-.467.182-.8.398-1.15.748-.35.35-.566.683-.748 1.15-.137.353-.3.882-.344 1.857-.047 1.023-.058 1.351-.058 3.807v.468c0 2.456.011 2.784.058 3.807.045.975.207 1.504.344 1.857.182.466.399.8.748 1.15.35.35.683.566 1.15.748.353.137.882.3 1.857.344 1.054.048 1.37.058 4.041.058h.08c2.597 0 2.917-.01 3.96-.058.976-.045 1.505-.207 1.858-.344.466-.182.8-.398 1.15-.748.35-.35.566-.683.748-1.15.137-.353.3-.882.344-1.857.048-1.055.058-1.37.058-4.041v-.08c0-2.597-.01-2.917-.058-3.96-.045-.976-.207-1.505-.344-1.858a3.096 3.096 0 0 0-.748-1.15 3.098 3.098 0 0 0-1.15-.748c-.353-.137-.882-.3-1.857-.344-1.023-.047-1.351-.058-3.807-.058ZM12 6.865a5.135 5.135 0 1 1 0 10.27 5.135 5.135 0 0 1 0-10.27Zm0 1.802a3.333 3.333 0 1 0 0 6.666 3.333 3.333 0 0 0 0-6.666Zm5.338-3.205a1.2 1.2 0 1 1 0 2.4 1.2 1.2 0 0 1 0-2.4Z"
-                    ></path></svg
-                  ></a
-                >
-              </li>
-              <!-- <li>
-                <a
-                  aria-label="GitHub"
-                  class="transition hover:text-neutral-700"
-                  href="https://github.com"
-                  ><svg
-                    viewBox="0 0 24 24"
-                    aria-hidden="true"
-                    class="h-6 w-6 fill-current"
-                    ><path
-                      fill-rule="evenodd"
-                      clip-rule="evenodd"
-                      d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"
-                    ></path></svg
-                  ></a
-                >
-              </li> -->
-              <!-- <li>
-                <a
-                  aria-label="Dribbble"
-                  class="transition hover:text-neutral-700"
-                  href="https://dribbble.com"
-                  ><svg
-                    viewBox="0 0 24 24"
-                    aria-hidden="true"
-                    class="h-6 w-6 fill-current"
-                    ><path
-                      fill-rule="evenodd"
-                      clip-rule="evenodd"
-                      d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10c5.51 0 10-4.48 10-10S17.51 2 12 2Zm6.605 4.61a8.502 8.502 0 0 1 1.93 5.314c-.281-.054-3.101-.629-5.943-.271-.065-.141-.12-.293-.184-.445a25.42 25.42 0 0 0-.564-1.236c3.145-1.28 4.577-3.124 4.761-3.362ZM12 3.475c2.17 0 4.154.813 5.662 2.148-.152.216-1.443 1.941-4.48 3.08-1.399-2.57-2.95-4.675-3.189-5A8.688 8.688 0 0 1 12 3.475Zm-3.633.803a53.889 53.889 0 0 1 3.167 4.935c-3.992 1.063-7.517 1.04-7.896 1.04a8.581 8.581 0 0 1 4.729-5.975ZM3.453 12.01v-.26c.37.01 4.512.065 8.775-1.215.25.477.477.965.694 1.453-.109.033-.228.065-.336.098-4.404 1.42-6.747 5.303-6.942 5.629a8.523 8.523 0 0 1-2.191-5.705ZM12 20.547a8.482 8.482 0 0 1-5.239-1.8c.152-.315 1.888-3.656 6.703-5.337.022-.01.033-.01.054-.022a35.32 35.32 0 0 1 1.823 6.475 8.402 8.402 0 0 1-3.341.684Zm4.761-1.465c-.086-.52-.542-3.015-1.659-6.084 2.679-.423 5.022.271 5.314.369a8.468 8.468 0 0 1-3.655 5.715Z"
-                    ></path></svg
-                  ></a
-                >
-              </li> -->
-            </ul>
+            {#each INSTRUMENT_OPTIONS as inst}
+              <option value={inst}>{inst}</option>
+            {/each}
+          </select>
+        </div>
+
+        <!-- Trend at 9:30 PM -->
+        <div>
+          <label for="entry-trend-930" class="block text-xs font-medium text-zinc-300">
+            Yest.Trend
+          </label>
+          <select
+            id="entry-trend-930"
+            bind:value={formTrend930}
+            class="mt-1 w-full cursor-pointer rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 shadow-sm transition [color-scheme:dark] focus:border-indigo-400 focus:ring-1 focus:ring-indigo-400 focus:outline-none"
+          >
+            {#each TREND_OPTIONS as opt}
+              <option value={opt}>{opt}</option>
+            {/each}
+          </select>
+        </div>
+
+        <!-- Current Trend -->
+        <div>
+          <label for="entry-current-trend" class="block text-xs font-medium text-zinc-300">
+            Current Trend
+          </label>
+          <select
+            id="entry-current-trend"
+            bind:value={formCurrentTrend}
+            class="mt-1 w-full cursor-pointer rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 shadow-sm transition [color-scheme:dark] focus:border-indigo-400 focus:ring-1 focus:ring-indigo-400 focus:outline-none"
+          >
+            {#each TREND_OPTIONS as opt}
+              <option value={opt}>{opt}</option>
+            {/each}
+          </select>
+        </div>
+
+        <!-- Result -->
+        <div>
+          <label for="entry-result" class="block text-xs font-medium text-zinc-300">
+            Result
+          </label>
+          <select
+            id="entry-result"
+            bind:value={formResult}
+            class="mt-1 w-full cursor-pointer rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 shadow-sm transition [color-scheme:dark] focus:border-indigo-400 focus:ring-1 focus:ring-indigo-400 focus:outline-none"
+          >
+            {#each TREND_OPTIONS as opt}
+              <option value={opt}>{opt}</option>
+            {/each}
+          </select>
+        </div>
+      </div>
+
+      <!-- Reasons Field + Submit/Cancel Buttons -->
+      <div class="mt-3 flex flex-col gap-3 sm:flex-row sm:items-end">
+        <div class="flex-1">
+          <label for="entry-reasons" class="block text-xs font-medium text-zinc-300">
+            Reasons
+          </label>
+          <input
+            id="entry-reasons"
+            type="text"
+            placeholder="Enter PCR shift, max pain, or session notes..."
+            bind:value={formReasons}
+            class="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-500 shadow-sm transition focus:border-indigo-400 focus:ring-1 focus:ring-indigo-400 focus:outline-none"
+          />
+        </div>
+
+        <div class="flex items-center gap-2">
+          <button
+            type="submit"
+            disabled={saving}
+            class="cursor-pointer rounded-md border border-emerald-400/60 bg-emerald-500/20 px-4 py-2 text-sm font-semibold text-emerald-200 shadow-sm transition hover:bg-emerald-500/30 hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            {#if saving}
+              Saving...
+            {:else if editingId}
+              Update Entry
+            {:else}
+              Add Entry
+            {/if}
+          </button>
+
+          {#if editingId}
+            <button
+              type="button"
+              on:click={resetForm}
+              disabled={saving}
+              class="cursor-pointer rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm font-semibold text-zinc-300 shadow-sm transition hover:border-zinc-600 hover:bg-[#2f2f34] hover:text-white"
+            >
+              Cancel
+            </button>
+          {/if}
+        </div>
+      </div>
+    </form>
+
+    <!-- Date Filter Bar -->
+    <div class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-zinc-700/90 bg-zinc-900/40 px-4 py-2.5 shadow-sm">
+      <div class="flex flex-wrap items-center gap-2">
+        <label for="filter-date" class="text-xs font-medium text-zinc-300 sm:text-sm">
+          Filter by Date:
+        </label>
+        <input
+          id="filter-date"
+          type="date"
+          bind:value={filterDate}
+          on:change={() => {
+            filterRange = filterDate ? "CUSTOM" : "ALL";
+            applyFiltersAndPagination(1);
+          }}
+          class="cursor-pointer rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 shadow-sm transition [color-scheme:dark] focus:border-indigo-400 focus:ring-1 focus:ring-indigo-400 focus:outline-none sm:text-sm"
+        />
+
+        {#if filterRange !== "TODAY"}
+          <button
+            type="button"
+            on:click={() => setDateRange("TODAY")}
+            class="cursor-pointer rounded-md border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25"
+          >
+            Today
+          </button>
+        {/if}
+
+        <button
+          type="button"
+          on:click={() => setDateRange("1W")}
+          class="cursor-pointer rounded-md border px-2.5 py-1.5 text-xs font-medium transition {filterRange === '1W'
+            ? 'border-emerald-300 bg-emerald-950/40 text-emerald-300'
+            : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600 hover:bg-[#2f2f34] hover:text-white'}"
+        >
+          1 Week
+        </button>
+
+        <button
+          type="button"
+          on:click={() => setDateRange("2W")}
+          class="cursor-pointer rounded-md border px-2.5 py-1.5 text-xs font-medium transition {filterRange === '2W'
+            ? 'border-emerald-300 bg-emerald-950/40 text-emerald-300'
+            : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600 hover:bg-[#2f2f34] hover:text-white'}"
+        >
+          2 Week
+        </button>
+
+        <button
+          type="button"
+          on:click={() => setDateRange("1M")}
+          class="cursor-pointer rounded-md border px-2.5 py-1.5 text-xs font-medium transition {filterRange === '1M'
+            ? 'border-emerald-300 bg-emerald-950/40 text-emerald-300'
+            : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600 hover:bg-[#2f2f34] hover:text-white'}"
+        >
+          1 Month
+        </button>
+
+        <button
+          type="button"
+          on:click={() => setDateRange("2M")}
+          class="cursor-pointer rounded-md border px-2.5 py-1.5 text-xs font-medium transition {filterRange === '2M'
+            ? 'border-emerald-300 bg-emerald-950/40 text-emerald-300'
+            : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600 hover:bg-[#2f2f34] hover:text-white'}"
+        >
+          2 Months
+        </button>
+
+        <button
+          type="button"
+          on:click={() => setDateRange("ALL")}
+          class="cursor-pointer rounded-md border px-2.5 py-1.5 text-xs font-medium transition {filterRange === 'ALL'
+            ? 'border-emerald-300 bg-emerald-950/40 text-emerald-300'
+            : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600 hover:bg-[#2f2f34] hover:text-white'}"
+        >
+          Show All Dates
+        </button>
+      </div>
+
+      <span class="text-xs text-zinc-400">
+        Sheet Tab: <span class="font-mono text-zinc-200">{TAB_NAME}</span>
+      </span>
+    </div>
+
+    <!-- Data Table -->
+    <div class="mt-4 flow-root">
+      <div class="overflow-hidden rounded-lg border border-zinc-700 bg-[#27272a] shadow-md">
+        {#if loading}
+          <div class="px-4 py-10 text-center text-sm text-zinc-300">
+            Loading {TAB_NAME} records...
+          </div>
+        {:else if error}
+          <div class="px-4 py-10 text-center text-sm font-medium text-red-300">
+            {error}
+          </div>
+        {:else if rows.length === 0}
+          <div class="px-4 py-10 text-center text-sm text-zinc-300">
+            No records found{filterDate ? ` for ${formatDisplayDate(filterDate)}` : ""} in {TAB_NAME}.
+          </div>
+        {:else}
+          <div class="custom-scrollbar max-h-[44rem] overflow-auto [color-scheme:dark]">
+            <table class="min-w-full divide-y divide-zinc-700 bg-[#27272a]">
+              <thead class="sticky top-0 z-10 bg-zinc-900/95 backdrop-blur-xs">
+                <tr class="divide-x divide-zinc-700/80">
+                  <th
+                    scope="col"
+                    class="py-3.5 pr-3 pl-4 text-left text-xs font-semibold tracking-wider text-zinc-200 uppercase sm:pl-6 sm:text-sm sm:normal-case sm:tracking-normal"
+                  >
+                    Date
+                  </th>
+                  <th
+                    scope="col"
+                    class="px-3 py-3.5 text-center text-xs font-semibold tracking-wider text-zinc-200 uppercase sm:text-sm sm:normal-case sm:tracking-normal"
+                  >
+                    Instrument
+                  </th>
+                  <th
+                    scope="col"
+                    class="px-3 py-3.5 text-center text-xs font-semibold tracking-wider text-zinc-200 uppercase sm:text-sm sm:normal-case sm:tracking-normal"
+                  >
+                    Yest.Trend
+                  </th>
+                  <th
+                    scope="col"
+                    class="px-3 py-3.5 text-center text-xs font-semibold tracking-wider text-zinc-200 uppercase sm:text-sm sm:normal-case sm:tracking-normal"
+                  >
+                    Current Trend
+                  </th>
+                  <th
+                    scope="col"
+                    class="px-3 py-3.5 text-center text-xs font-semibold tracking-wider text-zinc-200 uppercase sm:text-sm sm:normal-case sm:tracking-normal"
+                  >
+                    Result
+                  </th>
+                  <th
+                    scope="col"
+                    class="px-3 py-3.5 text-left text-xs font-semibold tracking-wider text-zinc-200 uppercase sm:text-sm sm:normal-case sm:tracking-normal"
+                  >
+                    Reasons
+                  </th>
+                  <th
+                    scope="col"
+                    class="py-3.5 pr-4 pl-3 text-right text-xs font-semibold tracking-wider text-zinc-200 uppercase sm:pr-6 sm:text-sm sm:normal-case sm:tracking-normal"
+                  >
+                    Actions
+                  </th>
+                </tr>
+              </thead>
+
+              <tbody class="divide-y divide-zinc-700/80 bg-[#27272a]">
+                {#each rows as r (r.id)}
+                  <tr
+                    class="divide-x divide-zinc-700/60 transition hover:bg-zinc-900/50 {editingId === r.id
+                      ? 'bg-amber-950/25'
+                      : ''}"
+                  >
+                    <td class="py-3.5 pr-3 pl-4 text-xs font-medium whitespace-nowrap text-zinc-200 tabular-nums sm:pl-6 sm:text-sm">
+                      {formatDisplayDate(r.date)}
+                    </td>
+                    <td class="px-3 py-3.5 text-center whitespace-nowrap">
+                      <span class={getInstrumentBadgeClass(r.instrument)}>
+                        {r.instrument}
+                      </span>
+                    </td>
+                    <td class="px-3 py-3.5 text-center whitespace-nowrap">
+                      <span class={getTrendBadgeClass(r.trendAt930Pm)}>
+                        {r.trendAt930Pm}
+                      </span>
+                    </td>
+                    <td class="px-3 py-3.5 text-center whitespace-nowrap">
+                      <span class={getTrendBadgeClass(r.currentTrend)}>
+                        {r.currentTrend}
+                      </span>
+                    </td>
+                    <td class="px-3 py-3.5 text-center whitespace-nowrap">
+                      <span class={getTrendBadgeClass(r.result)}>
+                        {r.result}
+                      </span>
+                    </td>
+                    <td class="max-w-xs px-3 py-3.5 text-xs text-zinc-300 sm:text-sm">
+                      {r.reasons || "-"}
+                    </td>
+                    <td class="py-3.5 pr-4 pl-3 text-right text-xs whitespace-nowrap sm:pr-6">
+                      <div class="inline-flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          on:click={() => handleEditClick(r)}
+                          disabled={saving}
+                          class="cursor-pointer rounded border border-indigo-400/40 bg-indigo-500/15 px-2.5 py-1 font-semibold text-indigo-200 transition hover:bg-indigo-500/30 disabled:opacity-50"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          on:click={() => handleDeleteClick(r)}
+                          disabled={saving}
+                          class="cursor-pointer rounded border border-red-400/40 bg-red-500/15 px-2.5 py-1 font-semibold text-red-200 transition hover:bg-red-500/30 disabled:opacity-50"
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        {/if}
+
+        <!-- Pagination Footer -->
+        <div class="flex flex-col gap-3 border-t border-zinc-700 bg-zinc-900/40 px-3 py-3 text-zinc-100 sm:flex-row sm:items-center sm:justify-between sm:px-6">
+          <div class="text-center text-xs text-zinc-400 tabular-nums sm:text-left sm:text-sm">
+            Showing <span class="font-semibold text-zinc-200">{rows.length}</span> of
+            <span class="font-semibold text-zinc-200">{filteredRecords.length}</span> rows
+          </div>
+
+          <div class="flex flex-wrap items-center justify-center gap-1.5 sm:justify-end">
+            <button
+              type="button"
+              on:click={() => goToPage(currentPage - 1)}
+              disabled={currentPage <= 1 || loading}
+              class="cursor-pointer rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-semibold text-zinc-300 shadow-sm transition hover:border-zinc-600 hover:bg-[#2f2f34] hover:text-white disabled:cursor-not-allowed disabled:border-zinc-800 disabled:bg-zinc-900/40 disabled:text-zinc-500 disabled:opacity-60 sm:px-3 sm:text-sm"
+            >
+              Previous
+            </button>
+
+            {#each pageNumbers as num}
+              <button
+                type="button"
+                on:click={() => goToPage(num)}
+                disabled={loading}
+                aria-current={num === currentPage ? "page" : undefined}
+                class="cursor-pointer rounded-md border px-2.5 py-1.5 text-xs font-semibold tabular-nums shadow-sm transition disabled:cursor-not-allowed disabled:opacity-60 sm:px-3 sm:text-sm {num === currentPage
+                  ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30 hover:text-white'
+                  : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600 hover:bg-[#2f2f34] hover:text-white'}"
+              >
+                {num}
+              </button>
+            {/each}
+
+            <button
+              type="button"
+              on:click={() => goToPage(currentPage + 1)}
+              disabled={currentPage >= totalPages || loading}
+              class="cursor-pointer rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-semibold text-zinc-300 shadow-sm transition hover:border-zinc-600 hover:bg-[#2f2f34] hover:text-white disabled:cursor-not-allowed disabled:border-zinc-800 disabled:bg-zinc-900/40 disabled:text-zinc-500 disabled:opacity-60 sm:px-3 sm:text-sm"
+            >
+              Next
+            </button>
           </div>
         </div>
       </div>
@@ -331,70 +918,31 @@ Reach out today and let’s bring your ideas to life together.
   </div>
 </main>
 
+<style>
+  .custom-scrollbar {
+    scrollbar-width: thin;
+    scrollbar-color: #52525b #18181b;
+  }
 
+  .custom-scrollbar::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
 
+  .custom-scrollbar::-webkit-scrollbar-track {
+    background: #18181b;
+  }
 
-<!-- modeal -->
+  .custom-scrollbar::-webkit-scrollbar-thumb {
+    background-color: #52525b;
+    border-radius: 9999px;
+  }
 
+  .custom-scrollbar::-webkit-scrollbar-thumb:hover {
+    background-color: #71717a;
+  }
 
-<!-- Include this script tag or install `@tailwindplus/elements` via npm: -->
-
-
-
-<!-- Modal toggle -->
-
-
-<!-- Main modal -->
-<!-- Background overlay -->
-
-{#if success}
-<div 
-    class="fixed inset-0 z-50 flex justify-center items-center bg-black/50"
->
-    <!-- Modal wrapper -->
-    <div class="relative p-4 w-full max-w-md">
-        <!-- Modal content -->
-        <div class="relative bg-white rounded-2xl shadow-lg dark:bg-gray-800">
-            
-            <!-- Modal header -->
-            <div class="flex items-center justify-between p-4 border-b border-gray-200 dark:border-gray-700 rounded-t">
-                <h3 class="text-lg font-semibold text-gray-900 dark:text-white">
-                    🎉 Thank You!
-                </h3>
-                <button 
-                    type="button" 
-                    class="text-gray-400 hover:text-gray-900 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-full p-2"
-                    on:click={() => success = null}
-                >
-                    <svg class="w-3 h-3" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 14 14">
-                        <path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" 
-                            d="m1 1 6 6m0 0 6 6M7 7l6-6M7 7l-6 6"/>
-                    </svg>
-                    <span class="sr-only">Close</span>
-                </button>
-            </div>
-
-            <!-- Modal body -->
-            <div class="p-6 text-center">
-                <p class="text-base text-gray-600 dark:text-gray-300">
-                    Your submission has been received successfully.  
-                    We appreciate your trust and support! 💖
-                </p>
-            </div>
-
-            <!-- Modal footer -->
-            <div class="flex justify-center p-4 border-t border-gray-200 dark:border-gray-700">
-                <button 
-                    type="button" 
-                    class="px-6 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 focus:ring-4 focus:ring-blue-300"
-                    on:click={() => success = null}
-                >
-                    Close
-                </button>
-            </div>
-        </div>
-    </div>
-</div>
-{/if}
-
-
+  .custom-scrollbar::-webkit-scrollbar-corner {
+    background: #18181b;
+  }
+</style>
