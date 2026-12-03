@@ -1,7 +1,3 @@
-
-
-
-
 <script>
   import { onMount, onDestroy } from "svelte";
 
@@ -145,9 +141,6 @@
     return `${h12}:${String(min).padStart(2, "0")} ${ampm}`;
   }
 
-  // Builds [startMs, endMs] for chosen date D:
-  // - If D is today (or empty): start = (D - 1) startHour:startMin, end = D todayEndHour:todayEndMin:59.999
-  // - If D is a past date:    start = (D - 1) startHour:startMin, end = D pastEndHour:pastEndMin:59.999
   function getRollingSessionRangeMs(chosenDateIso, cfg) {
     const todayIso = getTodayIST();
     const baseIso = chosenDateIso || todayIso;
@@ -169,7 +162,6 @@
     };
   }
 
-  // Converts "Dec_2026" -> "2026-12"
   function monthSuffixToYearMonth(monthSuffix) {
     const match = String(monthSuffix || "").match(/^([A-Za-z]{3})_(\d{4})$/);
     if (!match) return "";
@@ -272,7 +264,6 @@
     return dt.getHours() * 60 + dt.getMinutes() + dt.getSeconds() / 60;
   }
 
-  // Returns { dateFull: "dd-mm-yyyy", dateShort: "dd-mm-yy", timeFormatted: "hh:mm AM/PM" }
   function splitDateAndTime12Hr(rawStr) {
     const dt = parseTimestampToDate(rawStr);
     if (!dt) {
@@ -402,9 +393,6 @@
     return parsed;
   }
 
-  // Finds the most recent transition inside [startMs, endMs] where trend changed
-  // from any state (Neutral / - / Buy / Sell) into ("Buy" or "Sell"). Falls back
-  // to the latest row inside [startMs, endMs] if no transition occurred yet.
   function pickLatestInRange(sortedNewestFirstRows, startMs, endMs, windowLabel) {
     let fallbackLatest = null;
 
@@ -550,7 +538,6 @@
     return sharedAudioCtx;
   }
 
-  // Synthesize a clean chime via a persistent, unlocked Web Audio API context
   async function playAlertSound(direction) {
     try {
       const ctx = unlockAudioContext();
@@ -586,10 +573,14 @@
   function sendBrowserNotification(alertObj) {
     if (typeof window === "undefined" || !("Notification" in window)) return;
     if (Notification.permission === "granted") {
-      new Notification(`${alertObj.coin} Trend Alert: ${alertObj.to.toUpperCase()}`, {
-        body: `Changed from ${alertObj.from} → ${alertObj.to.toUpperCase()} at ${alertObj.time} (PCR: ${alertObj.pcr}, Max Pain: ${alertObj.maxPain})`,
-        tag: alertObj.id
-      });
+      try {
+        new Notification(`${alertObj.coin} Trend Alert: ${alertObj.to.toUpperCase()}`, {
+          body: `Changed from ${alertObj.from} → ${alertObj.to.toUpperCase()} at ${alertObj.time} (PCR: ${alertObj.pcr}, Max Pain: ${alertObj.maxPain})`,
+          tag: alertObj.id
+        });
+      } catch (err) {
+        console.warn("Browser notification error:", err);
+      }
     }
   }
 
@@ -597,7 +588,7 @@
     alertsEnabled = !alertsEnabled;
     if (alertsEnabled) {
       unlockAudioContext();
-      playAlertSound("Buy");
+      await playAlertSound("Buy");
 
       if (
         typeof window !== "undefined" &&
@@ -613,7 +604,8 @@
     }
   }
 
-  // Scans newest-first rows within ALERT_MAX_AGE_MS for shifts into Buy/Sell
+  // Triggers only when trend changes into Buy or Sell from a different label
+  // (ignores Buy -> Buy and Sell -> Sell)
   function evaluateTrendTransition(coin, sortedRows) {
     if (!alertsEnabled || !Array.isArray(sortedRows) || sortedRows.length < 2) return;
 
@@ -659,7 +651,6 @@
     }
   }
 
-  // Finds the single nearest row per date for each target time within MAX_TIME_DIFF_MINUTES
   function buildHighlightedRowKeys(sourceRows) {
     const matchedKeys = new Set();
     const rowsByDate = new Map();
@@ -793,7 +784,6 @@
 
     fetchAndFilterData(selectedCoin, selectedMonth, selectedDate, 1);
 
-    // Poll even when tab is in the background so browser notifications fire on time
     pollTimer = setInterval(() => {
       fetchAndFilterData(selectedCoin, selectedMonth, selectedDate, currentPage, {
         silent: true
