@@ -451,7 +451,7 @@
 </script>
 
 <svelte:head>
-  <title>Forex Factory Calendar — {formatDisplayDate(selectedDate, false) || "All Dates"}</title>
+  <title>Axel X — Kishor</title>
 </svelte:head>
 
 <div class="min-h-screen bg-[#27272a] py-6 text-zinc-100 sm:py-8">
