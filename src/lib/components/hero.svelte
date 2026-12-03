@@ -8,6 +8,8 @@
   // Persist alerted transitions across reloads so recent shifts trigger once even if caught 1–2 rows later
   const ALERT_STORAGE_KEY = "pcr_last_alerted_signatures_v1";
   const ALERT_MAX_AGE_MS = 2 * 60 * 60 * 1000; // Catch any shift that happened in the last 2 hours
+  const TRIGGER_FROM_LABELS = new Set(["Neutral", "-"]);
+  const TRIGGER_TO_LABELS = new Set(["Buy", "Sell"]);
 
   // Target times in minutes from midnight (IST)
   // 5:30am (330), 6:30am (390), 10:30am (630), 2:30pm (870), 5:30pm (1050), 9:30pm (1290)
@@ -344,7 +346,7 @@
     if (typeof window === "undefined" || !("Notification" in window)) return;
     if (Notification.permission === "granted") {
       new Notification(`${alertObj.coin} Trend Alert: ${alertObj.to.toUpperCase()}`, {
-        body: `Changed from Neutral → ${alertObj.to.toUpperCase()} at ${alertObj.time} (PCR: ${alertObj.pcr}, Max Pain: ${alertObj.maxPain})`,
+        body: `Changed from ${alertObj.from} → ${alertObj.to.toUpperCase()} at ${alertObj.time} (PCR: ${alertObj.pcr}, Max Pain: ${alertObj.maxPain})`,
         tag: alertObj.id
       });
     }
@@ -370,7 +372,7 @@
     }
   }
 
-  // Scans newest-first rows within ALERT_MAX_AGE_MS for the latest Neutral -> Buy or Neutral -> Sell shift
+  // Scans newest-first rows within ALERT_MAX_AGE_MS for Neutral/- -> Buy/Sell shifts
   function evaluateTrendTransition(coin, sortedRows) {
     if (!alertsEnabled || !Array.isArray(sortedRows) || sortedRows.length < 2) return;
 
@@ -387,15 +389,15 @@
       const prevLabel = older?.trend?.label;
       const currLabel = newer?.trend?.label;
 
-      if (prevLabel === "Neutral" && (currLabel === "Buy" || currLabel === "Sell")) {
-        const signature = `${coin}__${newer.dateKey}__${newer.timeFormatted}__${currLabel}`;
+      if (TRIGGER_FROM_LABELS.has(prevLabel) && TRIGGER_TO_LABELS.has(currLabel)) {
+        const signature = `${coin}__${newer.dateKey}__${newer.timeFormatted}__${prevLabel}__${currLabel}`;
         if (hasAlreadyAlerted(signature)) return;
 
         markAsAlerted(signature);
         activeAlert = {
           id: signature,
           coin,
-          from: "Neutral",
+          from: prevLabel,
           to: currLabel,
           pcr: newer.pcr,
           maxPain: newer.maxPain,
@@ -657,7 +659,7 @@
           />
           <div class="text-xs sm:text-sm">
             <span class="font-bold tracking-wide uppercase">
-              {activeAlert.coin} Trend Shift: Neutral → {activeAlert.to.toUpperCase()}
+              {activeAlert.coin} Trend Shift: {activeAlert.from} → {activeAlert.to.toUpperCase()}
             </span>
             <span class="mt-0.5 block text-zinc-300 sm:mt-0 sm:ml-2 sm:inline">
               at <strong class="font-mono">{activeAlert.time}</strong> ({activeAlert.date}) ·
