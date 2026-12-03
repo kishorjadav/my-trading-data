@@ -451,7 +451,7 @@
 </script>
 
 <svelte:head>
-  <title>Axel X — Kishor</title>
+  <title>Axel X - Services</title>
 </svelte:head>
 
 <div class="min-h-screen bg-[#27272a] py-6 text-zinc-100 sm:py-8">
